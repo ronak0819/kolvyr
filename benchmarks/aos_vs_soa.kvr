@@ -1,5 +1,5 @@
 // Head-to-Head Native Benchmark:
-// Traditional AoS `Vec<Particle>` (Blood / Rust / C++ default)
+// Traditional AoS `Vec<Particle>` (Rust / C++ default)
 //   vs
 // Kolvyr First-Class `soa struct Particle` + Auto-Fused SIMD `sweep`
 //   vs
@@ -89,7 +89,7 @@ fn main() {
     }
 
     // ------------------------------------------------------------------
-    // Benchmark A: Traditional AoS Vec<ParticleAoS> (Blood/Rust baseline)
+    // Benchmark A: Traditional AoS Vec<ParticleAoS> (Rust/C++ baseline)
     // ------------------------------------------------------------------
     let t0 = time_ms()
     for step in 0..steps {

@@ -1,26 +1,24 @@
-# Kolvyr Architecture & Comparison with Blood
+# Kolvyr Compiler Architecture
 
-## Why Kolvyr Exists
+## Compiler Architecture Overview
 
-After cloning and inspecting [`anomalyco/blood`](../blood) (`proglang/blood`), we examined its self-hosted compiler pipeline (`compiler/`):
+Kolvyr v0.3.0 is a standalone, zero-external-crate Rust compiler targeting native C11 (GCC/AVX2/OpenMP/BLAS) and CUDA/cuBLAS (`.cu`):
 
-| Stage | Blood (`proglang/blood/compiler/`) | Kolvyr (`proglang/kolvyr/src/`) |
+| Stage | Module(s) (`src/`) | Responsibility |
 |---|---|---|
-| Lexing & Parsing | `syntax/` (66 `.blood` files) | `lexer.rs`, `parser.rs`, `ast.rs`, `span.rs` |
-| Name & Type Checking | `resolve/` (62 files), `check/` (269 files) | `sema.rs` (types, `needs`/`provide`, `requires`/`ensures`) |
-| Ownership Checking | `own/` (143 files) | `sema.rs` (move tracking, `E0301` use-after-move) |
-| IR & Verification | `cfg/` (55), `bir/` (28), `ir/` (39), `prove/` (44) | `soa_opt.rs` (column liveness, SIMD purity, sweep fusion) |
-| Codegen & Backend | `codegen/` (35), `emit/` (171), `llvm/` (203), `link/` (76) | `codegen.rs` (64B-aligned SoA C11 + AVX2 + OpenMP), `toolchain.rs` |
+| Lexing & Parsing | `lexer.rs`, `parser.rs`, `ast.rs`, `span.rs` | Tokenization, Pratt expression parser, interpolated strings, diagnostics |
+| Modules & Generics | `loader.rs`, `mono.rs` | Recursive `import` resolution, cycle detection (`E0701`), compile-time monomorphization |
+| Semantic Analysis | `sema.rs` | Type checking, effects (`needs`/`provide`, `pure`/`E0405`), move semantics (`E0301`), contracts |
+| Formal Verification | `verify.rs`, `smt.rs` | WP VC generation, zero-dep symbolic/DBM/FM prover, SMT-LIB2 emitter & Z3 fallback (`E0801`–`E0804`) |
+| SoA Optimizer | `soa_opt.rs` | Column liveness & hot-column pruning, branchless SIMD eligibility, adjacent sweep fusion |
+| Codegen & Backend | `codegen.rs`, `cuda_gen.rs`, `toolchain.rs` | 64B-aligned SoA C11 + AVX2 + OpenMP + BLAS + RAII + verified elision, CUDA/cuBLAS `.cu` emitter |
 
-A search across `blood/compiler/syntax/` confirmed Blood has **no** native `soa` columnar layout keyword, **no** compiler-managed hot-column liveness pruning, and **no** automatic adjacent loop/sweep fusion.
-
-Blood excels at:
-- Algebraic effects (`needs` / `provide` / `service` / `layer`)
-- Ownership and move safety without a GC
-- Runtime contracts (`requires` / `ensures`)
+Core design strengths:
+- First-class `soa struct`, `Table<T>`, and auto-fused `sweep` / `sweep parallel` / `reduce`
+- Compile-time formal verification (`kolvyr verify`) with exact counterexamples and `--verified-elide-checks`
+- Algebraic effects (`needs` / `provide` / `service` / `layer`) and strict `pure` modifiers
+- Recursive RAII destructors and strict move-on-assign without a GC
 - Built-in deterministic `test "..."` blocks
-
-Kolvyr keeps those strengths and adds a genuinely novel **data-oriented compiler backend** centered around `soa struct`, `Table<T>`, and `sweep` / `sweep parallel` / `reduce`.
 
 ---
 
@@ -28,7 +26,7 @@ Kolvyr keeps those strengths and adds a genuinely novel **data-oriented compiler
 
 ### 1. Memory Layout: AoS vs. 64-Byte Aligned SoA
 
-In a conventional language (Blood, Rust, C++), `Vec<Particle>` stores records contiguously as **Array of Structures (AoS)**:
+In a conventional language (Rust, C++, Go), `Vec<Particle>` stores records contiguously as **Array of Structures (AoS)**:
 
 ```
 [ x y z vx vy vz mass charge id kind alive age r g b a ] [ x y z vx ... ]
@@ -84,32 +82,37 @@ With `-O3 -march=native -ftree-vectorize -fno-trapping-math -ffp-contract=fast`,
   source.kvr
       │
       ▼
-  lexer.rs ──► parser.rs ──► ast.rs
-                                │
-                                ▼
-                             sema.rs
-                   (types, effects E0401,
-                    ownership move E0301,
-                    contracts E0501/E0502)
-                                │
-                                ▼
-                            soa_opt.rs
-                 (column liveness & pruning,
-                  branchless SIMD analysis,
-                  adjacent sweep fusion)
-                                │
-                    ┌───────────┴───────────┐
-                    ▼                       ▼
-              kolvyr inspect           codegen.rs
-                                   (C11 + 64B SoA +
-                                    AVX2 + OpenMP +
-                                    RAII auto-free)
-                                            │
-                                            ▼
-                                      toolchain.rs
-                                   (GCC 16 -O3 native,
-                                    static libgomp)
-                                            │
-                                            ▼
-                                    native .exe binary
+  loader.rs ──► lexer.rs ──► parser.rs ──► mono.rs
+                                              │
+                                              ▼
+                                           sema.rs
+                                 (types, effects E0401/E0405,
+                                  ownership move E0301,
+                                  contracts E0501–E0506)
+                                              │
+                                              ▼
+                                          soa_opt.rs
+                               (column liveness & pruning,
+                                branchless SIMD analysis,
+                                adjacent sweep fusion)
+                                              │
+                          ┌───────────────────┼───────────────────┐
+                          ▼                   ▼                   ▼
+                    kolvyr inspect      verify.rs / smt.rs    cuda_gen.rs
+                                      (symbolic + Z3 prover,   (.cu kernels,
+                                       E0801–E0804, elision)    cublasDgemm)
+                                              │
+                                              ▼
+                                         codegen.rs
+                                      (C11 + 64B SoA +
+                                       AVX2 + OpenMP + BLAS +
+                                       recursive RAII)
+                                              │
+                                              ▼
+                                        toolchain.rs
+                                     (GCC 16 -O3 native,
+                                      static libgomp)
+                                              │
+                                              ▼
+                                      native .exe binary
 ```

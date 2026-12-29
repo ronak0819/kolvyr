@@ -1,4 +1,4 @@
-// Kolvyr Effects & Deterministic Testing (inspired by Blood's needs/provide)
+// Kolvyr Effects & Deterministic Testing (needs/provide)
 // Run with: kolvyr test examples/effects_test.kvr
 
 service Clock {

@@ -1209,7 +1209,7 @@ impl Parser {
                 Some(Expr::new(ExprKind::InterpStr(expr_parts), tok.span))
             }
             TokenKind::Dot => {
-                // Blood-style leading-dot enum variant: `.Some(x)`, `.None`
+                // Leading-dot enum variant: `.Some(x)`, `.None`
                 let start = self.advance().span;
                 let (variant, vspan) = self.expect_ident("variant name")?;
                 let payload = if self.eat(&TokenKind::LParen) {

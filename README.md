@@ -1,6 +1,8 @@
 # Kolvyr v0.3.0 (`.kvr`)
 
-**Kolvyr** is a standalone, native-compiled systems & data-oriented programming language built from scratch in Rust (zero external crate dependencies), inspired by [`anomalyco/blood`](https://github.com/anomalyco/blood) and engineered around two compiler-level hooks:
+### **Write structs once. Prove them safe at compile time. Run them at AVX2, OpenMP & CUDA speed.**
+
+**Kolvyr** is a standalone, native-compiled systems & data-oriented programming language built from scratch in Rust (zero external crate dependencies) and engineered around two compiler-level hooks:
 
 > **1. First-Class Structure-of-Arrays (`soa struct`) Tables** + column-liveness-pruned, auto-fused, branchless AVX2 SIMD, OpenMP, BLAS & CUDA/cuBLAS pipelines.
 >
