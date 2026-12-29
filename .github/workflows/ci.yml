@@ -1,0 +1,54 @@
+name: Kolvyr CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GCC, OpenMP, Z3, and Python 3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc libgomp1 z3 python3
+          gcc --version
+          z3 --version
+          python3 --version
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run full compiler, proof, Z3 & Python FFI test suite
+        run: cargo test -- --nocapture
+
+      - name: Build release compiler
+        run: cargo build --release
+
+      - name: Verify & certify YC Demo Suites
+        run: |
+          ./target/release/kolvyr verify examples/verified_physics.kvr --strict
+          ./target/release/kolvyr certify benchmarks/yc_demo/demo1_agent_guardrails.kvr --strict --require-pure --deny-effect Net --deny-effect FileSystem -o /tmp/demo1.proof.json
+          ./target/release/kolvyr certify benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr --strict --require-pure -o /tmp/demo2.proof.json
+          ./target/release/kolvyr certify benchmarks/yc_demo/demo3_verified_particles.kvr --strict --require-pure -o /tmp/demo3.proof.json
+          ./target/release/kolvyr build benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr --shared --release --verified --emit-python -o /tmp/libdemo2.so
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, '/tmp')
+          import libdemo2_kolvyr as kv
+          p = kv.stable_softmax_prob(0.0, 2.0, 3.5, 1e-6)
+          assert 0.0 <= p <= 1.0, p
+          try:
+              kv.stable_softmax_prob(0.0, 2.0, 3.5, 0.0)
+              raise AssertionError("expected ValueError on eps=0.0")
+          except ValueError:
+              pass
+          print("Linux Python FFI smoke test OK: p=", p)
+          PY
+          ./target/release/kolvyr build benchmarks/yc_demo/demo3_verified_particles.kvr --shared --release --verified --emit-python -o /tmp/libdemo3.so
+          ./target/release/kolvyr emit-cuda benchmarks/yc_demo/demo3_verified_particles.kvr -o /tmp/demo3.cu
+          ! ./target/release/kolvyr verify benchmarks/yc_demo/demo1_agent_guardrails_broken.kvr --strict --deny-effect Net

@@ -418,6 +418,7 @@ impl<'a> Codegen<'a> {
 #include <stdarg.h>
 #include <math.h>
 #include <float.h>
+#include <time.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif

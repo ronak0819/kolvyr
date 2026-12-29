@@ -1,0 +1,39 @@
+// YC Demo 1 (CERTIFIED FIXED VERSION)
+// Certify:
+//   kolvyr certify benchmarks/yc_demo/demo1_agent_guardrails.kvr --strict --require-pure --deny-effect Net --deny-effect FileSystem -o demo1.proof.json
+
+struct Account {
+    balance: i64
+}
+
+pure fn withdraw(mut account: Account, amount: i64)
+    requires { amount >= 0 }
+    requires { account.balance >= amount }
+    ensures { _ => account.balance == old(account.balance) - amount }
+    ensures { _ => account.balance >= 0 }
+{
+    account.balance = account.balance - amount
+}
+
+export pure fn sum_ledger(entries: Vec<i64>, count: i64) -> i64
+    requires { count >= 0 }
+    requires { count <= entries.len() }
+{
+    let total: i64 = 0
+    for i in 0..count
+        invariant { i >= 0 }
+        invariant { i <= count }
+    {
+        total += entries[i]
+    }
+    return total
+}
+
+export pure fn run_demo1() -> i64 {
+    let acct = Account { balance: 250 }
+    withdraw(mut acct, 75)
+    let tx = vec_zeros_i64(3)
+    tx[0] = 10; tx[1] = 20; tx[2] = 30
+    let s = sum_ledger(tx, 3)
+    return acct.balance + s
+}

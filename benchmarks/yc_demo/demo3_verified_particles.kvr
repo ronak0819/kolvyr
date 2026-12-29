@@ -1,0 +1,39 @@
+// YC Demo 3 — 2,000,000-Particle Verified SoA Sweep (Python .dll + Emitted CUDA .cu)
+// 16 fields total, only 4 hot columns (x, vx, mass, alive) touched -> 75.0% RAM & PCIe bandwidth saved!
+
+soa struct Particle {
+    x: f64
+    y: f64
+    z: f64
+    vx: f64
+    vy: f64
+    vz: f64
+    mass: f64
+    charge: f64
+    id: i64
+    kind: i64
+    alive: i64
+    age: f64
+    r: f64
+    g: f64
+    b: f64
+    a: f64
+}
+
+export pure fn step_particles(mut tbl: Table<Particle>, dt: f64, force: f64)
+    requires { dt > 0.0 }
+    requires { forall p in tbl: p.mass > 0.0 }
+{
+    sweep parallel p in tbl where p.alive == 1 {
+        p.vx += (force / p.mass) * dt
+    }
+    sweep parallel p in tbl where p.alive == 1 {
+        p.x += p.vx * dt
+    }
+}
+
+export pure fn total_energy(tbl: Table<Particle>) -> f64
+    requires { forall p in tbl: p.mass > 0.0 }
+{
+    return sweep parallel p in tbl where p.alive == 1 reduce sum { 0.5 * p.mass * p.vx * p.vx }
+}

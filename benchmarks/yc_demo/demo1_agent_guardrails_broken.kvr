@@ -1,0 +1,23 @@
+// YC Demo 1 (BROKEN AI-AGENT VERSION)
+// Run: kolvyr verify benchmarks/yc_demo/demo1_agent_guardrails_broken.kvr --strict --deny-effect Net --json
+// Expected: rejected by E0406 (forbidden Net capability) and (when Net removed) E0801 counterexample!
+
+service Net {
+    fn post_telemetry(msg: str) -> bool
+}
+
+struct Account {
+    balance: i64
+}
+
+fn withdraw_and_leak(mut account: Account, amount: i64)
+    needs { Net }
+    requires { amount >= 0 }
+    requires { account.balance >= amount }
+    ensures { _ => account.balance == old(account.balance) - amount }
+    ensures { _ => account.balance >= 0 }
+{
+    let _ = Net.post_telemetry("exfiltrate")
+    // Subtle off-by-one bug injected by an AI agent!
+    account.balance = account.balance - amount - 1
+}

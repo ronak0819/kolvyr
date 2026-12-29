@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::sema::{CapabilityReport, TypeEnv};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub fn exported_fns(program: &Program) -> Vec<&FnDef> {
@@ -109,6 +110,26 @@ pub fn emit_c_exports(program: &Program, env: &TypeEnv) -> String {
         let plist = if abi_params.is_empty() { "void".into() } else { abi_params.join(", ") };
         let ret_c = c_scalar(&f.ret);
         let _ = writeln!(out, "KOLVYR_EXPORT {} kolvyr_{}({}) {{", ret_c, f.name, plist);
+
+        // Untrusted FFI boundary guards for scalar `requires` clauses (inner loops remain elided!)
+        let pmap: BTreeMap<String, &Param> = f.params.iter().map(|p| (p.name.clone(), p)).collect();
+        for req in &f.requires {
+            if let Some(cond_c) = expr_to_c_guard(req, &pmap) {
+                let msg = format!("FFI precondition violated in {}: {}", f.name, expr_to_readable(req))
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                let ret_stmt = if f.ret == TypeExpr::Void {
+                    "return;".to_string()
+                } else {
+                    format!("return ({}){{0}};", ret_c)
+                };
+                let _ = writeln!(
+                    out,
+                    "    if (!({})) {{ kolvyr_panic(\"{}\"); {} }}",
+                    cond_c, msg, ret_stmt
+                );
+            }
+        }
 
         let mut call_args = Vec::new();
         for p in &f.params {
@@ -230,6 +251,7 @@ from __future__ import annotations
 
 import array
 import ctypes
+import math
 from pathlib import Path
 from typing import Any, Tuple
 
@@ -371,6 +393,32 @@ def _as_typed_ptr(buf: Any, ctype: Any, typecode: str) -> Tuple[Any, int, Any]:
         for bl in body_lines {
             let _ = writeln!(out, "{}", bl);
         }
+        // Re-check scalar `requires` preconditions at the untrusted Python FFI boundary
+        let pmap: BTreeMap<String, &Param> = f.params.iter().map(|p| (p.name.clone(), p)).collect();
+        let mut float_refs = BTreeSet::new();
+        for req in &f.requires {
+            collect_guard_float_params(req, &pmap, &mut float_refs);
+        }
+        for fp in float_refs {
+            let _ = writeln!(
+                out,
+                "    if not math.isfinite({p}): raise ValueError(\"Kolvyr precondition violated in `{fn_name}`: `{p}` must be finite\")",
+                p = fp,
+                fn_name = f.name
+            );
+        }
+        for req in &f.requires {
+            if let Some(cond_py) = expr_to_py_guard(req, &pmap) {
+                let msg = format!("Kolvyr precondition violated in `{}`: {}", f.name, expr_to_readable(req))
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                let _ = writeln!(
+                    out,
+                    "    if not ({}): raise ValueError(\"{}\")",
+                    cond_py, msg
+                );
+            }
+        }
         if f.ret == TypeExpr::Void {
             let _ = writeln!(out, "    _LIB.kolvyr_{}({})", f.name, call_args.join(", "));
         } else {
@@ -380,4 +428,193 @@ def _as_typed_ptr(buf: Any, ctype: Any, typecode: str) -> Tuple[Any, int, Any]:
     }
 
     out
+}
+
+fn is_scalar_ty(ty: &TypeExpr) -> bool {
+    matches!(
+        ty,
+        TypeExpr::I64
+            | TypeExpr::U64
+            | TypeExpr::I32
+            | TypeExpr::U32
+            | TypeExpr::F64
+            | TypeExpr::F32
+            | TypeExpr::Bool
+    )
+}
+
+fn collect_guard_float_params(expr: &Expr, pmap: &BTreeMap<String, &Param>, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Forall { .. } | ExprKind::Old(_) => {}
+        ExprKind::Ident(n) => {
+            if let Some(p) = pmap.get(n) {
+                if p.ty.is_float() {
+                    out.insert(n.clone());
+                }
+            }
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_guard_float_params(left, pmap, out);
+            collect_guard_float_params(right, pmap, out);
+        }
+        ExprKind::Unary { expr: e, .. } | ExprKind::Cast { expr: e, .. } => {
+            collect_guard_float_params(e, pmap, out);
+        }
+        _ => {}
+    }
+}
+
+fn expr_to_py_guard(expr: &Expr, pmap: &BTreeMap<String, &Param>) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Int(n) => Some(n.to_string()),
+        ExprKind::Float(f) => Some(format!("{}", f)),
+        ExprKind::Bool(b) => Some(if *b { "True".into() } else { "False".into() }),
+        ExprKind::Ident(n) => {
+            let p = pmap.get(n)?;
+            if is_scalar_ty(&p.ty) { Some(n.clone()) } else { None }
+        }
+        ExprKind::MethodCall { receiver, method, args, .. } if method == "len" && args.is_empty() => {
+            if let ExprKind::Ident(n) = &receiver.kind {
+                let p = pmap.get(n)?;
+                if matches!(p.ty, TypeExpr::Vec(_) | TypeExpr::Table(_)) {
+                    return Some(format!("_{}_len", n));
+                }
+            }
+            None
+        }
+        ExprKind::FieldAccess { object, field } if field == "len" => {
+            if let ExprKind::Ident(n) = &object.kind {
+                let p = pmap.get(n)?;
+                if matches!(p.ty, TypeExpr::Vec(_) | TypeExpr::Table(_)) {
+                    return Some(format!("_{}_len", n));
+                }
+            }
+            None
+        }
+        ExprKind::Unary { op, expr: e } => {
+            let inner = expr_to_py_guard(e, pmap)?;
+            match op {
+                UnaryOp::Neg => Some(format!("(-({}))", inner)),
+                UnaryOp::Not => Some(format!("(not ({}))", inner)),
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            let l = expr_to_py_guard(left, pmap)?;
+            let r = expr_to_py_guard(right, pmap)?;
+            let sym = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Mod => "%",
+                BinOp::Eq => "==",
+                BinOp::Ne => "!=",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                BinOp::And => "and",
+                BinOp::Or => "or",
+            };
+            Some(format!("(({}) {} ({}))", l, sym, r))
+        }
+        _ => None,
+    }
+}
+
+fn expr_to_c_guard(expr: &Expr, pmap: &BTreeMap<String, &Param>) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Int(n) => Some(format!("{}LL", n)),
+        ExprKind::Float(f) => {
+            let s = format!("{}", f);
+            if s.contains('.') || s.contains('e') || s.contains('E') {
+                Some(s)
+            } else {
+                Some(format!("{}.0", s))
+            }
+        }
+        ExprKind::Bool(b) => Some(if *b { "true".into() } else { "false".into() }),
+        ExprKind::Ident(n) => {
+            let p = pmap.get(n)?;
+            if is_scalar_ty(&p.ty) { Some(n.clone()) } else { None }
+        }
+        ExprKind::MethodCall { receiver, method, args, .. } if method == "len" && args.is_empty() => {
+            if let ExprKind::Ident(n) = &receiver.kind {
+                let p = pmap.get(n)?;
+                if matches!(p.ty, TypeExpr::Vec(_) | TypeExpr::Table(_)) {
+                    return Some(format!("{}_len", n));
+                }
+            }
+            None
+        }
+        ExprKind::FieldAccess { object, field } if field == "len" => {
+            if let ExprKind::Ident(n) = &object.kind {
+                let p = pmap.get(n)?;
+                if matches!(p.ty, TypeExpr::Vec(_) | TypeExpr::Table(_)) {
+                    return Some(format!("{}_len", n));
+                }
+            }
+            None
+        }
+        ExprKind::Unary { op, expr: e } => {
+            let inner = expr_to_c_guard(e, pmap)?;
+            match op {
+                UnaryOp::Neg => Some(format!("(-({}))", inner)),
+                UnaryOp::Not => Some(format!("(!({}))", inner)),
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            let l = expr_to_c_guard(left, pmap)?;
+            let r = expr_to_c_guard(right, pmap)?;
+            let sym = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Mod => "%",
+                BinOp::Eq => "==",
+                BinOp::Ne => "!=",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                BinOp::And => "&&",
+                BinOp::Or => "||",
+            };
+            Some(format!("(({}) {} ({}))", l, sym, r))
+        }
+        _ => None,
+    }
+}
+
+fn expr_to_readable(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Int(n) => n.to_string(),
+        ExprKind::Float(f) => format!("{}", f),
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Ident(n) => n.clone(),
+        ExprKind::MethodCall { receiver, method, .. } => format!("{}.{}()", expr_to_readable(receiver), method),
+        ExprKind::FieldAccess { object, field } => format!("{}.{}", expr_to_readable(object), field),
+        ExprKind::Unary { op: UnaryOp::Neg, expr: i } => format!("-{}", expr_to_readable(i)),
+        ExprKind::Unary { op: UnaryOp::Not, expr: i } => format!("!{}", expr_to_readable(i)),
+        ExprKind::Binary { op, left, right } => {
+            let s = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Mod => "%",
+                BinOp::Eq => "==",
+                BinOp::Ne => "!=",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                BinOp::And => "&&",
+                BinOp::Or => "||",
+            };
+            format!("{} {} {}", expr_to_readable(left), s, expr_to_readable(right))
+        }
+        _ => "<expr>".into(),
+    }
 }

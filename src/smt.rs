@@ -607,6 +607,14 @@ pub fn find_z3() -> Option<PathBuf> {
     static Z3_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
     Z3_PATH
         .get_or_init(|| {
+            if let Ok(env_path) = std::env::var("KOLVYR_Z3") {
+                if !env_path.is_empty() {
+                    let p = PathBuf::from(env_path);
+                    if p.exists() {
+                        return Some(p);
+                    }
+                }
+            }
             if Command::new("z3")
                 .arg("--version")
                 .stdout(Stdio::null())
@@ -617,10 +625,18 @@ pub fn find_z3() -> Option<PathBuf> {
             {
                 return Some(PathBuf::from("z3"));
             }
+            if let Ok(profile) = std::env::var("USERPROFILE") {
+                let p = PathBuf::from(profile).join("tools").join("z3").join("bin").join("z3.exe");
+                if p.exists() {
+                    return Some(p);
+                }
+            }
             let candidates = [
-                r"C:\Users\Ronak\tools\z3\bin\z3.exe",
                 r"C:\msys64\ucrt64\bin\z3.exe",
                 r"C:\msys64\mingw64\bin\z3.exe",
+                "/opt/homebrew/bin/z3",
+                "/usr/local/bin/z3",
+                "/usr/bin/z3",
             ];
             for c in candidates {
                 let p = PathBuf::from(c);

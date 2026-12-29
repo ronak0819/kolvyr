@@ -1,6 +1,17 @@
 # Kolvyr v0.3.0 (`.kvr`)
 
+[![CI](https://github.com/ronak0819/kolvyr/actions/workflows/ci.yml/badge.svg)](https://github.com/ronak0819/kolvyr/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 ### **Write structs once. Prove them safe at compile time. Run them at AVX2, OpenMP & CUDA speed.**
+
+| Capability | **Kolvyr v0.3** | Anthropic Rattle | Rust | Mojo | Python |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Formal `requires`/`ensures` + Z3 | **Yes (built-in + Z3)** | Yes | Plugins only | No | No |
+| Compile-Time Capability Sandboxing (`--deny-effect Net`) | **Yes (`E0406` + JSON)** | No | No | No | No |
+| Auto-Fused SoA AVX2 + OpenMP + CUDA | **Yes (75% BW pruned)** | No | Manual | Manual / MAX | No (needs C/NumPy) |
+| 1-Line Verified Python FFI Drop-In | **Yes (`--emit-python`)** | No | Manual (PyO3) | Partial | Native |
+| Cross-Platform / Zero Crate Deps | **Yes (0 deps, MIT)** | Unmaintained / Linux-only | Large toolchain | Proprietary | Runtime VM |
 
 **Kolvyr** is a standalone, native-compiled systems & data-oriented programming language built from scratch in Rust (zero external crate dependencies) and engineered around two compiler-level hooks:
 
@@ -29,7 +40,24 @@
 - **Unified agent repair JSON (`src/agent_json.rs`):** `--json` on `check`, `verify`, and `build` outputs `"ok"`, `"capabilities": { "pure", "needs", ... }`, `"counterexample"`, and tailored `"repair_hint"` strings for closed-loop AI self-repair.
 - **Drop-in shared library & Python FFI (`src/ffi_gen.rs`):** `export fn` (validated FFI-safe ABI, `E0901`) with `kolvyr build <file.kvr> --shared --release --verified --emit-python`:
   - Proof-gated compilation (refuses to compile unless `kolvyr verify --strict` passes 100%).
-  - Emits standalone `.dll` / `.so` (zero DLL PATH setup on Windows via static `libgcc`/`libgomp`/`libwinpthread`), `<name>.h` C ABI header, and zero-dependency `<name>_kolvyr.py` (`ctypes`) wrapper.
+  - Compiles standalone `.dll` / `.so` (zero DLL PATH setup on Windows via static `libgcc`/`libgomp`/`libwinpthread`), `<name>.h` C ABI header, and zero-dependency `<name>_kolvyr.py` (`ctypes`) wrapper.
+  - **Untrusted boundary guards:** scalar `requires` clauses are re-checked at Python/C FFI entrypoints (`math.isfinite` + condition, raising `ValueError` in Python) while inner loops stay 100% check-elided.
+
+## What's New in v0.3.0 (Phase 3 — Proof Certificates, YC Demo Suites & CI)
+
+- **SHA-256 Proof Certificates (`src/cert.rs`):** `kolvyr certify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]` emits a zero-dependency `kolvyr.proof.cert.v1` JSON certificate with FIPS 180-4 SHA-256 hashes (source, C, CUDA, optional binary, and canonical certificate body), every proven obligation & solver engine (`symbolic` vs `z3`), capability surface, SoA SIMD/bandwidth metrics, and explicit trust-boundary disclosures.
+- **3 YC Demo Suites (`benchmarks/yc_demo/`):** agent guardrails (`demo1`), NaN-proof selective-SSM + stable softmax/Sinkhorn (`demo2`), and 2M-particle verified SoA sweep + pruned CUDA `.cu` (`demo3`).
+- **MIT License & Linux CI:** [`LICENSE`](LICENSE) and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (installs GCC, Z3, Python 3, runs full `cargo test`, verifies & certifies all 3 demo suites).
+
+---
+
+## Verification Trust Boundaries (Honest Scope)
+
+Kolvyr's `kolvyr verify` and `kolvyr certify` explicitly disclose what is and is **not** modeled:
+1. **Floating-point arithmetic model:** `f64`/`f32` proofs use **Real arithmetic** (`QF_LIRA`/`QF_NIRA`) with domain axioms (`abs_f64 >= 0`, `exp(x) > 0`, `x <= 0 => exp(x) <= 1`, `sqrt(x) >= 0`, `min_f64`/`max_f64`/`clamp_f64`). IEEE-754 rounding, subnormals, overflow-to-`Inf`, and NaN bit-patterns are **not** bit-blasted with `QF_FP`.
+2. **Integer overflow:** Checked with exact `Int` arithmetic and interval-triggered overflow obligations (`i32`/`i64`/`u32`/`u64`) when operands are concrete or near limits; unconstrained integer sums are not flagged noisily.
+3. **FFI trust boundary:** Verified inner loops elide redundant checks. Scalar `requires` clauses (and finiteness of referenced float params) are re-checked at Python/C FFI entrypoints, while `forall` invariants over raw caller-supplied column pointers remain caller obligations.
+4. **CUDA execution:** `kolvyr emit-cuda` output is verified structurally (hot-column-only PCIe transfers, `cublasDgemm`), but `nvcc` is not installed on the development laptop.
 
 ## v0.2.0 Highlights
 
@@ -68,12 +96,13 @@ Hardware: Windows 11 laptop, Intel Core Ultra 5 125H, GCC 16.1.0 (`-O3 -march=na
 ### 4. Formal Verification ([`examples/verified_physics.kvr`](examples/verified_physics.kvr))
 - **`kolvyr verify --strict`:** **18/18 obligations proved** (`withdraw`, `kinetic_term`, `speed_from_vel`, `integrate_particles`, `sum_prefix`, `main`) in **~2.3–4.4 ms**
 - **Nonlinear SMT fallback (`x*x - 2*x*y + y*y >= 0.0`):** proved via live **Z3 5.5.0** (`109 ms`)
-- **Test suite:** `cargo test` → **43 passed, 0 failed**
 
-### 5. Verified Python 3.13 FFI Drop-In ([`examples/python_ffi_kernel.kvr`](examples/python_ffi_kernel.kvr) + [`examples/bench_python_ffi.py`](examples/bench_python_ffi.py))
-`1,000,000` bodies × `10` steps (`10,000,000` updates), Python `3.13.17`:
-- **Pure Python:** `2244.66 ms`
-- **Kolvyr AVX2+OpenMP verified `.dll` (checks elided):** **`18.79 ms`** (**`119.5× faster`**, checksum `1742400.00` matches Python)
+### 5. Verified Python 3.13 FFI Drop-In Benchmarks
+See [`BENCHMARKS_V03.md`](BENCHMARKS_V03.md) for full methodology, checksums, and trust boundaries:
+- [`examples/python_ffi_kernel.kvr`](examples/python_ffi_kernel.kvr) (`1M bodies × 10 steps`): Python `2244.66 ms` → Kolvyr `.dll` **`18.79 ms`** (**`119.5× faster`**)
+- [`benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr`](benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr) (`500k SSM slots × 5 steps`, Z3-proved softmax ∈ `[0, 1]`): Python `987.55 ms` → Kolvyr `.dll` **`15.00 ms`** (**`65.9× faster`**)
+- [`benchmarks/yc_demo/demo3_verified_particles.kvr`](benchmarks/yc_demo/demo3_verified_particles.kvr) (`2M × 16-field particles × 25 steps`, 75% cols pruned): Kolvyr `.dll` **`104.25–116.57 ms` (`428.9–479.6 M updates/s`)**, ~**`93.8×–101.4× faster`** than scaled pure Python
+- **Test suite:** `cargo test` → **49 passed, 0 failed**
 
 ---
 
@@ -84,6 +113,7 @@ Hardware: Windows 11 laptop, Intel Core Ultra 5 125H, GCC 16.1.0 (`-O3 -march=na
 | `kolvyr new <dir>` | Scaffold a starter `main.kvr` project |
 | `kolvyr check <file.kvr> [--deny-effect S] [--require-pure] [--json]` | Type, module, generic, effect (`E0401`/`E0405`), capability (`E0406`), ownership (`E0301`), and FFI (`E0901`) check |
 | `kolvyr verify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [--json]` | Prove contracts, bounds, div-by-zero, math domains & loop invariants (`E0801`–`E0804`) with `repair_hint` JSON |
+| `kolvyr certify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]` | Emit SHA-256 verifiable `kolvyr.proof.cert.v1` proof certificate |
 | `kolvyr inspect <file.kvr>` | Report SoA layouts, hot/cold columns, bandwidth savings, SIMD & fusion |
 | `kolvyr emit-c <file.kvr> [--verified-elide-checks]` | Print generated C11 / AVX2 / BLAS / OpenMP source |
 | `kolvyr emit-cuda <file.kvr> [-o out.cu]` | Generate standalone CUDA/cuBLAS `.cu` kernels |

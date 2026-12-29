@@ -1,5 +1,6 @@
 mod agent_json;
 mod ast;
+mod cert;
 mod codegen;
 mod cuda_gen;
 mod ffi_gen;
@@ -33,6 +34,7 @@ fn main() {
         "new" => cmd_new(&args[2..]),
         "check" => cmd_check(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
+        "certify" => cmd_certify(&args[2..]),
         "inspect" => cmd_inspect(&args[2..]),
         "emit-c" => cmd_emit_c(&args[2..]),
         "emit-cuda" => cmd_emit_cuda(&args[2..]),
@@ -70,6 +72,8 @@ COMMANDS:
                                        Type, effect, capability-policy, ownership & contract check
     verify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [--json]
                                        Prove contracts, bounds, div-by-zero & math domains
+    certify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]
+                                       Emit SHA-256 verifiable proof certificate (*.proof.json)
     inspect <file.kvr>                 Show SoA layouts, hot-column pruning & sweep fusion
     emit-c <file.kvr> [--verified-elide-checks]
                                        Print generated C11/SIMD/BLAS/OpenMP source
@@ -118,29 +122,35 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
     let path = Path::new(dir);
     fs::create_dir_all(path).map_err(|e| format!("failed to create `{}`: {}", dir, e))?;
     let main_kvr = path.join("main.kvr");
-    let template = r#"// Welcome to Kolvyr 0.2!
-// Run: kolvyr run main.kvr
+    let template = r#"// Welcome to Kolvyr 0.3!
+// Verify: kolvyr verify main.kvr --strict --require-pure
+// Run:    kolvyr run --release --verified-elide-checks main.kvr
 
-soa struct Point {
+soa struct Particle {
     x: f64
-    y: f64
-    z: f64
-    tag: i64
+    vx: f64
+    fx: f64
+    mass: f64
+}
+
+export pure fn step(mut pts: Table<Particle>, dt: f64)
+    requires { dt > 0.0 }
+    requires { forall p in pts: p.mass > 0.0 }
+{
+    sweep parallel p in pts {
+        p.vx += (p.fx / p.mass) * dt
+        p.x += p.vx * dt
+    }
 }
 
 fn main() {
-    let pts = Table.with_capacity<Point>(1024)
+    let pts = Table.with_capacity<Particle>(1024)
     for i in 0..1024 {
-        pts.push(Point { x: to_f64(i), y: to_f64(i) * 2.0, z: 0.0, tag: i % 4 })
+        pts.push(Particle { x: to_f64(i), vx: 0.0, fx: 2.0, mass: 1.0 })
     }
-
-    sweep p in pts {
-        p.x += 1.0
-        p.y *= 0.5
-    }
-
-    let total = sweep p in pts reduce sum { p.x + p.y }
-    println("Kolvyr 0.2 ready! sum = ${total}")
+    step(mut pts, 0.5)
+    let total = sweep parallel p in pts reduce sum { p.x }
+    println("Kolvyr 0.3 verified! sum = ${total}")
 }
 "#;
     fs::write(&main_kvr, template).map_err(|e| format!("failed to write `{}`: {}", main_kvr.display(), e))?;
@@ -298,6 +308,105 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let has_err = vr.disproved > 0 || (strict && vr.unknown > 0);
     if has_err {
         process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_certify(args: &[String]) -> Result<(), String> {
+    let mut file: Option<String> = None;
+    let mut strict = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut artifact_path: Option<PathBuf> = None;
+    let mut policy = sema::CapabilityPolicy::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--strict" => strict = true,
+            "--require-pure" => policy.require_pure = true,
+            "--deny-effect" => {
+                i += 1;
+                let svc = args.get(i).ok_or("missing service name after `--deny-effect`")?;
+                policy.deny_effects.insert(svc.clone());
+            }
+            "-o" => {
+                i += 1;
+                let o = args.get(i).ok_or("missing path after `-o`")?;
+                out_path = Some(PathBuf::from(o));
+            }
+            "--artifact" => {
+                i += 1;
+                let a = args.get(i).ok_or("missing path after `--artifact`")?;
+                artifact_path = Some(PathBuf::from(a));
+            }
+            x if x.starts_with('-') => return Err(format!("unknown flag `{}`", x)),
+            x => file = Some(x.to_string()),
+        }
+        i += 1;
+    }
+    let file = file.ok_or("usage: kolvyr certify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]")?;
+    let (mut program, source) = loader::load_program(Path::new(&file))?;
+    mono::monomorphize(&mut program);
+    let env = sema::check_with_policy(&mut program, &policy)
+        .map_err(|ds| span::render_diagnostics(&ds, &file, &source))?;
+    let soa_report = soa_opt::optimize_and_plan(&mut program, &env);
+    let caps = sema::analyze_capabilities(&program, &env);
+    let vr = verify::verify_program(&program, &env, strict);
+
+    if vr.disproved > 0 || (strict && vr.unknown > 0) {
+        let rendered = span::render_diagnostics(&vr.diagnostics, &file, &source);
+        return Err(format!(
+            "certification refused: {} disproved, {} unknown obligation(s).\n{}",
+            vr.disproved, vr.unknown, rendered
+        ));
+    }
+
+    let c_code = codegen::emit_c_with_opts(
+        &program,
+        &env,
+        &codegen::CodegenOptions {
+            test_mode: false,
+            elide_verified: true,
+            verified_fns: verify::verified_fn_set(&vr),
+            shared_lib: false,
+        },
+    );
+    let cuda_code = cuda_gen::emit_cuda(&program, &env);
+    let binary_sha256 = if let Some(ap) = artifact_path {
+        let bytes = fs::read(&ap).map_err(|e| format!("failed to read artifact `{}`: {}", ap.display(), e))?;
+        Some(cert::sha256_hex(&bytes))
+    } else {
+        None
+    };
+
+    let cert_json = cert::build_certificate_json(
+        &file,
+        &source,
+        &c_code,
+        &cuda_code,
+        &program,
+        &vr,
+        &caps,
+        &soa_report,
+        &cert::CertOptions {
+            strict,
+            policy,
+            binary_sha256,
+        },
+    );
+
+    if let Some(op) = out_path {
+        fs::write(&op, &cert_json).map_err(|e| format!("failed to write `{}`: {}", op.display(), e))?;
+        println!(
+            "Certified `{}` -> `{}` ({}/{} proved, pure={}, {:.2} ms)",
+            file,
+            op.display(),
+            vr.proved,
+            vr.total,
+            caps.pure,
+            vr.elapsed_ms
+        );
+    } else {
+        print!("{}", cert_json);
     }
     Ok(())
 }

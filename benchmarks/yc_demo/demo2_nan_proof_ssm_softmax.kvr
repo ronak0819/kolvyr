@@ -1,0 +1,45 @@
+// YC Demo 2 — NaN-Proof Selective-SSM + Stable Softmax / Sinkhorn Kernel
+// Certify: kolvyr certify benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr --strict --require-pure -o demo2.proof.json
+// Build:   kolvyr build benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr --shared --release --verified --emit-python -o benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.dll
+
+soa struct SsmSlot {
+    h: f64
+    a_gate: f64
+    b_inp: f64
+    decay: f64
+    logit: f64
+    prob: f64
+}
+
+export pure fn stable_softmax_prob(x: f64, max_x: f64, sum_exp: f64, eps: f64) -> f64
+    requires { x <= max_x }
+    requires { sum_exp >= 1.0 }
+    requires { eps > 0.0 }
+    ensures { r => r >= 0.0 && r <= 1.0 }
+{
+    return exp(x - max_x) / (sum_exp + eps)
+}
+
+export pure fn ssm_step_and_norm(mut tbl: Table<SsmSlot>, eps: f64, denom: f64)
+    requires { eps > 0.0 }
+    requires { denom >= 1.0 }
+    requires { forall s in tbl: s.decay > 0.0 }
+{
+    sweep parallel s in tbl {
+        s.h = s.h * exp(-s.decay) + s.a_gate * s.b_inp
+        s.prob = exp(s.logit) / (denom + eps)
+    }
+}
+
+export pure fn sinkhorn_row_norm(mut xs: Vec<f64>, row_sum: f64, eps: f64)
+    requires { row_sum >= 0.0 }
+    requires { eps > 0.0 }
+{
+    let n = xs.len()
+    for i in 0..n
+        invariant { i >= 0 }
+        invariant { i <= n }
+    {
+        xs[i] = xs[i] / (row_sum + eps)
+    }
+}

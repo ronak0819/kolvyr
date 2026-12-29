@@ -1727,9 +1727,10 @@ fn verify_fn(
     let mut results = Vec::with_capacity(gen.obligations.len());
     let mut all_proved = true;
     for ob in gen.obligations {
+        let enriched = enrich_with_domain_axioms(&ob);
         let mut status = prove_obligation_symbolic(&ob);
         if matches!(status, ProofStatus::Unknown { .. }) {
-            if let Some(z3_st) = smt::run_z3(&ob) {
+            if let Some(z3_st) = smt::run_z3(&enriched) {
                 status = z3_st;
             }
         }
@@ -1778,54 +1779,54 @@ fn verify_fn(
     }
 }
 
-pub fn prove_obligation_symbolic(ob: &Obligation) -> ProofStatus {
-    // 1. Expand ITE terms in assumptions and negated goal into pure branches
-    let mut all_forms = ob.assumptions.clone();
-    all_forms.push(ob.goal.clone().negate());
-
-    // Add domain axioms for math function applications appearing anywhere in the VC
+fn enrich_with_domain_axioms(ob: &Obligation) -> Obligation {
+    let mut out = ob.clone();
+    let mut scan = ob.assumptions.clone();
+    scan.push(ob.goal.clone());
     let mut apps = Vec::new();
-    for f in &all_forms {
+    for f in &scan {
         collect_apps_formula(f, &mut apps);
     }
     for app in apps {
         if let Term::App(name, args, _) = &app {
             match name.as_str() {
                 "abs_f64" if args.len() == 1 => {
-                    all_forms.push(Formula::cmp(CmpOp::Ge, app.clone(), Term::RealConst(0.0)));
-                    all_forms.push(Formula::cmp(CmpOp::Ge, app.clone(), args[0].clone()));
-                    all_forms.push(Formula::cmp(CmpOp::Ge, app.clone(), Term::Neg(Box::new(args[0].clone()))));
+                    out.assumptions.push(Formula::cmp(CmpOp::Ge, app.clone(), Term::RealConst(0.0)));
+                    out.assumptions.push(Formula::cmp(CmpOp::Ge, app.clone(), args[0].clone()));
+                    out.assumptions.push(Formula::cmp(CmpOp::Ge, app.clone(), Term::Neg(Box::new(args[0].clone()))));
                 }
                 "exp" if args.len() == 1 => {
-                    all_forms.push(Formula::cmp(CmpOp::Gt, app.clone(), Term::RealConst(0.0)));
+                    out.assumptions.push(Formula::cmp(CmpOp::Gt, app.clone(), Term::RealConst(0.0)));
+                    out.assumptions.push(Formula::Implies(
+                        Box::new(Formula::cmp(CmpOp::Le, args[0].clone(), Term::RealConst(0.0))),
+                        Box::new(Formula::cmp(CmpOp::Le, app.clone(), Term::RealConst(1.0))),
+                    ));
                 }
                 "sqrt" if args.len() == 1 => {
-                    all_forms.push(Formula::cmp(CmpOp::Ge, app.clone(), Term::RealConst(0.0)));
+                    out.assumptions.push(Formula::cmp(CmpOp::Ge, app.clone(), Term::RealConst(0.0)));
                 }
                 "min_f64" if args.len() == 2 => {
-                    all_forms.push(Formula::cmp(CmpOp::Le, app.clone(), args[0].clone()));
-                    all_forms.push(Formula::cmp(CmpOp::Le, app.clone(), args[1].clone()));
+                    out.assumptions.push(Formula::cmp(CmpOp::Le, app.clone(), args[0].clone()));
+                    out.assumptions.push(Formula::cmp(CmpOp::Le, app.clone(), args[1].clone()));
                 }
                 "max_f64" if args.len() == 2 => {
-                    all_forms.push(Formula::cmp(CmpOp::Ge, app.clone(), args[0].clone()));
-                    all_forms.push(Formula::cmp(CmpOp::Ge, app.clone(), args[1].clone()));
+                    out.assumptions.push(Formula::cmp(CmpOp::Ge, app.clone(), args[0].clone()));
+                    out.assumptions.push(Formula::cmp(CmpOp::Ge, app.clone(), args[1].clone()));
                 }
                 "clamp_f64" if args.len() == 3 => {
-                    all_forms.push(Formula::cmp(CmpOp::Ge, app.clone(), args[1].clone()));
-                    all_forms.push(Formula::cmp(CmpOp::Le, app.clone(), args[2].clone()));
+                    out.assumptions.push(Formula::cmp(CmpOp::Ge, app.clone(), args[1].clone()));
+                    out.assumptions.push(Formula::cmp(CmpOp::Le, app.clone(), args[2].clone()));
                 }
                 _ => {}
             }
         }
     }
-
-    // Add integer division axiom: a >= 0 && b > 0 => (a/b)*b <= a && a/b >= 0
     let mut divs = Vec::new();
-    for f in &all_forms {
+    for f in &scan {
         collect_int_divs_formula(f, &mut divs);
     }
     for (d_term, a, b) in divs {
-        all_forms.push(Formula::Implies(
+        out.assumptions.push(Formula::Implies(
             Box::new(Formula::and(vec![
                 Formula::cmp(CmpOp::Ge, a.clone(), Term::IntConst(0)),
                 Formula::cmp(CmpOp::Gt, b.clone(), Term::IntConst(0)),
@@ -1836,6 +1837,14 @@ pub fn prove_obligation_symbolic(ob: &Obligation) -> ProofStatus {
             ])),
         ));
     }
+    out
+}
+
+pub fn prove_obligation_symbolic(ob: &Obligation) -> ProofStatus {
+    // 1. Enrich with math domain axioms and expand ITE terms into pure branches
+    let enriched = enrich_with_domain_axioms(ob);
+    let mut all_forms = enriched.assumptions;
+    all_forms.push(enriched.goal.negate());
 
     let mut branches = vec![Vec::<Formula>::new()];
     for f in all_forms {

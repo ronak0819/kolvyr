@@ -4,3 +4,9 @@
 *.obj
 *.out
 *.pdb
+*.dll
+*.so
+*.dylib
+*.proof.json
+*_kolvyr.py
+__pycache__/

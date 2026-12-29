@@ -1,6 +1,24 @@
-use crate::{agent_json, codegen, cuda_gen, ffi_gen, loader, mono, parser, sema, smt, soa_opt, toolchain, verify};
+use crate::{agent_json, cert, codegen, cuda_gen, ffi_gen, loader, mono, parser, sema, smt, soa_opt, toolchain, verify};
 use std::fs;
 use std::process::Command;
+
+fn exe_ext() -> &'static str {
+    if cfg!(windows) { ".exe" } else { "" }
+}
+
+fn find_python() -> &'static str {
+    for cand in ["python3", "python"] {
+        if Command::new(cand)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return cand;
+        }
+    }
+    "python"
+}
 
 fn compile_and_check(src: &str) -> Result<(sema::TypeEnv, soa_opt::InspectReport, String), String> {
     let mut prog = parser::parse(src).map_err(|ds| ds.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))?;
@@ -14,7 +32,7 @@ fn compile_and_check(src: &str) -> Result<(sema::TypeEnv, soa_opt::InspectReport
 fn compile_and_run_native(name: &str, src: &str) -> String {
     let (_, _, c_code) = compile_and_check(src).expect("should compile cleanly");
     let tmp_c = std::env::temp_dir().join(format!("kolvyr_ut_{}_{}.c", name, std::process::id()));
-    let tmp_exe = std::env::temp_dir().join(format!("kolvyr_ut_{}_{}.exe", name, std::process::id()));
+    let tmp_exe = std::env::temp_dir().join(format!("kolvyr_ut_{}_{}{}", name, std::process::id(), exe_ext()));
     fs::write(&tmp_c, &c_code).unwrap();
     let opts = toolchain::CompileOptions { release: true, vec_report: false };
     let res = toolchain::compile_c(&tmp_c, &tmp_exe, &opts);
@@ -408,7 +426,7 @@ fn multifile_import_and_alias_and_cycle_detection() {
     let env = sema::check(&mut prog).expect("sema should succeed");
     let c = codegen::emit_c(&prog, &env, false);
     let tmp_c = dir.join("out.c");
-    let tmp_exe = dir.join("out.exe");
+    let tmp_exe = dir.join(format!("out{}", exe_ext()));
     fs::write(&tmp_c, &c).unwrap();
     toolchain::compile_c(&tmp_c, &tmp_exe, &toolchain::CompileOptions { release: false, vec_report: false }).unwrap();
     let out = Command::new(&tmp_exe).output().unwrap();
@@ -967,7 +985,7 @@ fn main() {
 
     // Execute elided binary natively
     let tmp_c = std::env::temp_dir().join(format!("kolvyr_ut_elided_{}.c", std::process::id()));
-    let tmp_exe = std::env::temp_dir().join(format!("kolvyr_ut_elided_{}.exe", std::process::id()));
+    let tmp_exe = std::env::temp_dir().join(format!("kolvyr_ut_elided_{}{}", std::process::id(), exe_ext()));
     fs::write(&tmp_c, &c_elided).unwrap();
     toolchain::compile_c(&tmp_c, &tmp_exe, &toolchain::CompileOptions { release: true, vec_report: false }).unwrap();
     let out = Command::new(&tmp_exe).output().unwrap();
@@ -1079,7 +1097,7 @@ fn caller_bad() {
 
 #[test]
 fn verify_live_z3_nonlinear_proof_and_counterexample() {
-    assert!(smt::z3_available(), "Z3 should be installed at C:\\Users\\Ronak\\tools\\z3\\bin\\z3.exe or on PATH");
+    assert!(smt::z3_available(), "Z3 should be installed on PATH, via KOLVYR_Z3, or under %USERPROFILE%\\tools\\z3\\bin\\z3.exe");
 
     // 1. Direct Z3 unsat/sat check
     let mut decls = std::collections::BTreeMap::new();
@@ -1396,7 +1414,7 @@ print("pyffi_ok")
     )
     .unwrap();
 
-    let out = Command::new("python").arg(&driver).output().expect("python should run");
+    let out = Command::new(find_python()).arg(&driver).output().expect("python should run");
     let _ = fs::remove_dir_all(&dir);
     assert!(
         out.status.success(),
@@ -1424,4 +1442,212 @@ fn proof_gated_shared_build_refuses_unverified() {
     let vr = verify::verify_program(&prog, &env, true);
     let _ = fs::remove_dir_all(&dir);
     assert!(vr.disproved > 0, "expected buggy export fn to fail proof gate");
+}
+
+// ---------------------------------------------------------------------------
+// Kolvyr v0.3 Phase 3 — Proof Certificates, FFI Guards & YC Demo Suite Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sha256_matches_nist_vectors() {
+    assert_eq!(
+        cert::sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        cert::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        cert::sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+#[test]
+fn certify_emits_valid_proof_certificate_json() {
+    let src = r#"
+soa struct Item {
+    x: f64
+    mass: f64
+    pad: f64
+}
+export pure fn step(mut tbl: Table<Item>, dt: f64)
+    requires { dt > 0.0 }
+    requires { forall p in tbl: p.mass > 0.0 }
+{
+    sweep parallel p in tbl {
+        p.x += (1.0 / p.mass) * dt
+    }
+}
+"#;
+    let mut prog = parser::parse(src).unwrap();
+    let env = sema::check(&mut prog).unwrap();
+    let soa = soa_opt::optimize_and_plan(&mut prog, &env);
+    let caps = sema::analyze_capabilities(&prog, &env);
+    let vr = verify::verify_program(&prog, &env, true);
+    assert_eq!(vr.disproved, 0);
+    assert_eq!(vr.unknown, 0);
+    let c_code = codegen::emit_c_with_opts(
+        &prog,
+        &env,
+        &codegen::CodegenOptions {
+            test_mode: false,
+            elide_verified: true,
+            verified_fns: verify::verified_fn_set(&vr),
+            shared_lib: false,
+        },
+    );
+    let cu_code = cuda_gen::emit_cuda(&prog, &env);
+    let mut policy = sema::CapabilityPolicy::default();
+    policy.require_pure = true;
+    policy.deny_effects.insert("Net".into());
+    let j = cert::build_certificate_json(
+        "item.kvr",
+        src,
+        &c_code,
+        &cu_code,
+        &prog,
+        &vr,
+        &caps,
+        &soa,
+        &cert::CertOptions { strict: true, policy, binary_sha256: None },
+    );
+    assert!(j.contains("\"schema\": \"kolvyr.proof.cert.v1\""));
+    assert!(j.contains("\"status\": \"certified\""));
+    assert!(j.contains("\"source_sha256\":"));
+    assert!(j.contains("\"artifact_c_sha256\":"));
+    assert!(j.contains("\"certificate_sha256\":"));
+    assert!(j.contains("\"trust_boundary\":"));
+    assert!(j.contains("\"soa_metrics\":"));
+    assert!(j.contains("\"bandwidth_saved_pct\":"));
+    assert!(j.contains("\"pure\": true"));
+}
+
+#[test]
+fn ffi_python_wrapper_raises_value_error_on_bad_precondition() {
+    let src = r#"
+export pure fn safe_div(a: f64, b: f64) -> f64
+    requires { b != 0.0 }
+{
+    return a / b
+}
+"#;
+    let mut prog = parser::parse(src).unwrap();
+    let env = sema::check(&mut prog).unwrap();
+    let _ = soa_opt::optimize_and_plan(&mut prog, &env);
+    let caps = sema::analyze_capabilities(&prog, &env);
+    let vr = verify::verify_program(&prog, &env, true);
+    assert_eq!(vr.disproved, 0);
+
+    let dir = std::env::temp_dir().join(format!("kolvyr_ffiguard_ut_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let c_path = dir.join("guard.c");
+    let lib_name = if cfg!(windows) { "guard.dll" } else { "libguard.so" };
+    let lib_path = dir.join(lib_name);
+    let py_path = dir.join("guard_kolvyr.py");
+
+    let c_code = codegen::emit_c_with_opts(
+        &prog,
+        &env,
+        &codegen::CodegenOptions {
+            test_mode: false,
+            elide_verified: true,
+            verified_fns: verify::verified_fn_set(&vr),
+            shared_lib: true,
+        },
+    );
+    fs::write(&c_path, &c_code).unwrap();
+    toolchain::compile_shared(&c_path, &lib_path, &toolchain::CompileOptions { release: true, vec_report: false }).unwrap();
+    let py_code = ffi_gen::emit_python_wrapper(&prog, &env, lib_name, true, &caps);
+    assert!(py_code.contains("raise ValueError("), "expected Python ValueError guard:\n{}", py_code);
+    assert!(py_code.contains("math.isfinite("), "expected finiteness guard:\n{}", py_code);
+    fs::write(&py_path, &py_code).unwrap();
+
+    let driver = dir.join("test_guard.py");
+    fs::write(
+        &driver,
+        r#"import math, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import guard_kolvyr as g
+assert math.isclose(g.safe_div(10.0, 2.0), 5.0)
+for bad_b in [0.0, float("nan"), float("inf")]:
+    try:
+        g.safe_div(10.0, bad_b)
+        raise AssertionError(f"expected ValueError for b={bad_b}")
+    except ValueError:
+        pass
+print("guard_ok")
+"#,
+    )
+    .unwrap();
+    let out = Command::new(find_python()).arg(&driver).output().expect("python should run");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "python guard test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "guard_ok");
+}
+
+#[test]
+fn yc_demo1_broken_caught_and_fixed_certified() {
+    let broken_path = std::path::Path::new("benchmarks/yc_demo/demo1_agent_guardrails_broken.kvr");
+    let (mut bprog, _) = loader::load_program(broken_path).expect("demo1 broken should load");
+    let mut pol = sema::CapabilityPolicy::default();
+    pol.deny_effects.insert("Net".into());
+    let err = sema::check_with_policy(&mut bprog, &pol).unwrap_err();
+    assert!(err.iter().any(|d| d.code == "E0406"), "expected E0406 for Net exfiltration, got: {:?}", err);
+
+    let (mut bprog2, _) = loader::load_program(broken_path).expect("demo1 broken should load");
+    let benv = sema::check(&mut bprog2).expect("sema without deny should pass");
+    let bvr = verify::verify_program(&bprog2, &benv, true);
+    assert!(bvr.diagnostics.iter().any(|d| d.code == "E0801"), "expected E0801 bug caught, got: {:?}", bvr.diagnostics);
+
+    let fixed_path = std::path::Path::new("benchmarks/yc_demo/demo1_agent_guardrails.kvr");
+    let (mut fprog, _) = loader::load_program(fixed_path).expect("demo1 fixed should load");
+    let mut fpol = sema::CapabilityPolicy::default();
+    fpol.require_pure = true;
+    fpol.deny_effects.insert("Net".into());
+    fpol.deny_effects.insert("FileSystem".into());
+    let fenv = sema::check_with_policy(&mut fprog, &fpol).expect("demo1 fixed must pass policy");
+    let _ = soa_opt::optimize_and_plan(&mut fprog, &fenv);
+    let fvr = verify::verify_program(&fprog, &fenv, true);
+    assert_eq!(fvr.disproved, 0, "demo1 fixed diags: {:?}", fvr.diagnostics);
+    assert_eq!(fvr.unknown, 0, "demo1 fixed diags: {:?}", fvr.diagnostics);
+}
+
+#[test]
+fn yc_demo2_nan_proof_ssm_and_softmax_verified() {
+    let p = std::path::Path::new("benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr");
+    let (mut prog, _) = loader::load_program(p).expect("demo2 should load");
+    let mut pol = sema::CapabilityPolicy::default();
+    pol.require_pure = true;
+    let env = sema::check_with_policy(&mut prog, &pol).expect("demo2 must be pure");
+    let _ = soa_opt::optimize_and_plan(&mut prog, &env);
+    let vr = verify::verify_program(&prog, &env, true);
+    assert_eq!(vr.disproved, 0, "demo2 diags: {:?}", vr.diagnostics);
+    assert_eq!(vr.unknown, 0, "demo2 diags: {:?}", vr.diagnostics);
+    assert!(vr.proved >= 5, "expected at least 5 proved obligations in demo2, got {}", vr.proved);
+}
+
+#[test]
+fn yc_demo3_2m_particles_verified_and_cuda_pruned() {
+    let p = std::path::Path::new("benchmarks/yc_demo/demo3_verified_particles.kvr");
+    let (mut prog, _) = loader::load_program(p).expect("demo3 should load");
+    let mut pol = sema::CapabilityPolicy::default();
+    pol.require_pure = true;
+    let env = sema::check_with_policy(&mut prog, &pol).expect("demo3 must be pure");
+    let soa = soa_opt::optimize_and_plan(&mut prog, &env);
+    assert_eq!(soa.fused_count, 1, "expected 2 sweeps in step_particles to auto-fuse");
+    let vr = verify::verify_program(&prog, &env, true);
+    assert_eq!(vr.disproved, 0, "demo3 diags: {:?}", vr.diagnostics);
+    assert_eq!(vr.unknown, 0, "demo3 diags: {:?}", vr.diagnostics);
+    let cu = cuda_gen::emit_cuda(&prog, &env);
+    assert!(cu.contains("d_mass") && cu.contains("d_vx") && cu.contains("d_x") && cu.contains("d_alive"));
+    assert!(!cu.contains("d_charge") && !cu.contains("d_age") && !cu.contains("d_r"));
 }
