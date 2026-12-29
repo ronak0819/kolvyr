@@ -1,0 +1,46 @@
+// Kolvyr v0.2.0 Native BLAS Benchmark + CUDA/cuBLAS Emit Demo
+// Run CPU benchmark:  kolvyr bench examples/blas_gemm_bench.kvr
+// Emit GPU CUDA code: kolvyr emit-cuda examples/blas_gemm_bench.kvr
+
+soa struct MatrixMeta {
+    x: f64
+    y: f64
+    tag: i64
+    flags: i64
+}
+
+fn main() {
+    let n: i64 = 512
+    let total = n * n
+    let a = vec_zeros_f64(total)
+    let b = vec_zeros_f64(total)
+    let c = vec_zeros_f64(total)
+
+    rng_seed(42)
+    for i in 0..total {
+        a[i] = rand_f64() - 0.5
+        b[i] = rand_f64() - 0.5
+    }
+
+    // Warm-up
+    blas_gemm(a, b, mut c, n, n, n)
+
+    let t0 = time_ms()
+    blas_gemm(a, b, mut c, n, n, n)
+    let ms = time_ms() - t0
+    let flops = 2.0 * to_f64(n) * to_f64(n) * to_f64(n)
+    let gflops = (flops / 1e9) / (ms / 1000.0)
+
+    let meta = Table.with_capacity<MatrixMeta>(1024)
+    for i in 0..1024 {
+        meta.push(MatrixMeta { x: c[i], y: 0.5, tag: i, flags: 0 })
+    }
+    sweep m in meta {
+        m.x += m.y
+    }
+
+    println("=== Kolvyr v0.2.0 BLAS DGEMM Benchmark (${n}x${n}) ===")
+    println("Elapsed:  ${fmt_f64(ms, 2)} ms")
+    println("Perf:     ${fmt_f64(gflops, 2)} GFLOP/s (CPU tiled AVX2 + OpenMP)")
+    println("Checksum: c[0]=${fmt_f64(c[0], 6)} c[last]=${fmt_f64(c[total - 1], 6)}")
+}

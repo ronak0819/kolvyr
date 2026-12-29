@@ -1,0 +1,1173 @@
+use crate::{codegen, cuda_gen, loader, mono, parser, sema, smt, soa_opt, toolchain, verify};
+use std::fs;
+use std::process::Command;
+
+fn compile_and_check(src: &str) -> Result<(sema::TypeEnv, soa_opt::InspectReport, String), String> {
+    let mut prog = parser::parse(src).map_err(|ds| ds.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))?;
+    mono::monomorphize(&mut prog);
+    let env = sema::check(&mut prog).map_err(|ds| ds.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))?;
+    let report = soa_opt::optimize_and_plan(&mut prog, &env);
+    let c = codegen::emit_c(&prog, &env, false);
+    Ok((env, report, c))
+}
+
+fn compile_and_run_native(name: &str, src: &str) -> String {
+    let (_, _, c_code) = compile_and_check(src).expect("should compile cleanly");
+    let tmp_c = std::env::temp_dir().join(format!("kolvyr_ut_{}_{}.c", name, std::process::id()));
+    let tmp_exe = std::env::temp_dir().join(format!("kolvyr_ut_{}_{}.exe", name, std::process::id()));
+    fs::write(&tmp_c, &c_code).unwrap();
+    let opts = toolchain::CompileOptions { release: true, vec_report: false };
+    let res = toolchain::compile_c(&tmp_c, &tmp_exe, &opts);
+    let _ = fs::remove_file(&tmp_c);
+    res.expect("gcc compile should succeed");
+    let out = Command::new(&tmp_exe).output().expect("run should succeed");
+    let _ = fs::remove_file(&tmp_exe);
+    assert!(out.status.success(), "program exited with non-zero: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn lex_and_parse_soa_sweep() {
+    let src = r#"
+soa struct Particle {
+    x: f64
+    y: f64
+    vx: f64
+    vy: f64
+    mass: f64
+    pad1: f64
+    pad2: f64
+    pad3: f64
+}
+
+fn main() {
+    let ps = Table.with_capacity<Particle>(100)
+    sweep p in ps where p.mass > 0.0 {
+        p.vx += 1.0
+    }
+    sweep p in ps where p.mass > 0.0 {
+        p.x += p.vx * 0.5
+    }
+    let total = sweep parallel p in ps reduce sum { p.x }
+    println("${total}")
+}
+"#;
+    let (_, report, c) = compile_and_check(src).expect("parse+sema+opt should pass");
+    assert_eq!(report.soa_structs.len(), 1);
+    assert_eq!(report.fused_count, 1, "expected 2 adjacent sweeps to fuse");
+    let fused = &report.sweeps.iter().find(|s| s.kind.starts_with("FusedSweep")).expect("missing fused sweep").plan;
+    assert_eq!(fused.fused_count, 2);
+    assert!(fused.hot_cols.contains("x"));
+    assert!(fused.hot_cols.contains("vx"));
+    assert!(fused.hot_cols.contains("mass"));
+    assert!(fused.cold_cols.contains("pad1"));
+    assert!(fused.cold_cols.contains("y"));
+    assert!(fused.bandwidth_saved_pct > 50.0, "expected >50% bandwidth savings, got {}", fused.bandwidth_saved_pct);
+    assert!(fused.simd_vectorizable);
+    assert!(c.contains("FUSED SoA sweep (2 stages merged)"));
+    assert!(c.contains("__builtin_assume_aligned"));
+}
+
+#[test]
+fn reject_non_soa_table() {
+    let src = r#"
+struct Plain {
+    x: f64
+}
+fn main() {
+    let t = Table.new<Plain>()
+}
+"#;
+    let err = compile_and_check(src).unwrap_err();
+    assert!(err.contains("E0601"), "expected E0601, got: {}", err);
+}
+
+#[test]
+fn reject_missing_effect_need() {
+    let src = r#"
+service Clock {
+    fn now() -> i64
+}
+fn read_time() -> i64 {
+    Clock.now()
+}
+"#;
+    let err = compile_and_check(src).unwrap_err();
+    assert!(err.contains("E0401"), "expected E0401, got: {}", err);
+}
+
+#[test]
+fn allow_effect_with_needs_and_provide() {
+    let src = r#"
+service Clock {
+    fn now() -> i64
+}
+layer Clock.Mock: Clock {
+    fn now() -> i64 {
+        return 42
+    }
+}
+fn read_time() -> i64 needs { Clock } {
+    return Clock.now()
+}
+fn main() {
+    provide { Clock.Mock } {
+        let t = read_time()
+        println("${t}")
+    }
+}
+"#;
+    let out = compile_and_run_native("effects", src);
+    assert_eq!(out, "42");
+}
+
+#[test]
+fn reject_use_after_move() {
+    let src = r#"
+soa struct Item {
+    v: f64
+}
+fn consume(move t: Table<Item>) -> u64 {
+    return t.len()
+}
+fn main() {
+    let items = Table.new<Item>()
+    let n = consume(move items)
+    let m = items.len()
+    println("${n} ${m}")
+}
+"#;
+    let err = compile_and_check(src).unwrap_err();
+    assert!(err.contains("E0301"), "expected E0301 use-after-move, got: {}", err);
+}
+
+#[test]
+fn end_to_end_fused_sweep_and_reduce() {
+    let src = r#"
+soa struct Body {
+    x: f64
+    vx: f64
+    mass: f64
+    color: i64
+    flags: i64
+}
+fn main() {
+    let bs = Table.with_capacity<Body>(1000)
+    for i in 0..1000 {
+        bs.push(Body { x: 0.0, vx: 2.0, mass: 1.0, color: i, flags: 0 })
+    }
+    sweep b in bs {
+        b.vx += 3.0
+    }
+    sweep b in bs {
+        b.x += b.vx * 2.0
+    }
+    let s = sweep parallel b in bs reduce sum { b.x }
+    let c = sweep b in bs where b.x > 5.0 reduce count { 1 }
+    println("${s}|${c}")
+}
+"#;
+    let out = compile_and_run_native("fused_exec", src);
+    assert_eq!(out, "10000|1000");
+}
+
+#[test]
+fn end_to_end_enum_match_and_methods() {
+    let src = r#"
+enum Status {
+    Idle
+    Running(i64)
+}
+struct Counter {
+    val: i64
+}
+fn Counter.bump(mut c: Counter, delta: i64) {
+    c.val += delta
+}
+fn main() {
+    let c = Counter { val: 10 }
+    c.bump(5)
+    let st: Status = .Running(c.val)
+    let out = match st {
+        .Idle => 0,
+        .Running(n) => n * 2,
+    }
+    println("${out}")
+}
+"#;
+    let out = compile_and_run_native("enum_match", src);
+    assert_eq!(out, "30");
+}
+
+#[test]
+fn end_to_end_contracts_pass() {
+    let src = r#"
+fn safe_div(a: i64, b: i64) -> i64
+    requires { b != 0 }
+    ensures { r => r * b <= a }
+{
+    return a / b
+}
+fn main() {
+    let x = safe_div(20, 3)
+    println("${x}")
+}
+"#;
+    let out = compile_and_run_native("contracts", src);
+    assert_eq!(out, "6");
+}
+
+#[test]
+fn end_to_end_math_builtins() {
+    let src = r#"
+fn main() {
+    let a = exp(1.0)
+    let b = log(a)
+    let c = log2(8.0)
+    let d = log10(1000.0)
+    let e = tanh(0.0)
+    let f = tan(0.0)
+    let g = pow(2.0, 10.0)
+    let h = floor(3.9)
+    let i = ceil(3.1)
+    let j = clamp_f64(12.0, 0.0, 5.0)
+    let k = min_f64(4.0, 2.0) + max_f64(1.0, 7.0)
+    assert approx_eq(b, 1.0, 1e-6), "log(exp(1))"
+    assert approx_eq(c, 3.0, 1e-6), "log2(8)"
+    assert approx_eq(d, 3.0, 1e-6), "log10(1000)"
+    assert approx_eq(e, 0.0, 1e-6), "tanh(0)"
+    assert approx_eq(f, 0.0, 1e-6), "tan(0)"
+    assert approx_eq(g, 1024.0, 1e-6), "pow(2,10)"
+    assert approx_eq(h, 3.0, 1e-6), "floor"
+    assert approx_eq(i, 4.0, 1e-6), "ceil"
+    assert approx_eq(j, 5.0, 1e-6), "clamp"
+    assert approx_eq(k, 9.0, 1e-6), "min+max"
+    println("math_ok")
+}
+"#;
+    let out = compile_and_run_native("math_builtins", src);
+    assert_eq!(out, "math_ok");
+}
+
+#[test]
+fn end_to_end_prng_deterministic() {
+    let src = r#"
+fn main() {
+    rng_seed(1337)
+    let a1 = rand_f64()
+    let n1 = rand_normal()
+    let k1 = rand_int(100)
+    rng_seed(1337)
+    let a2 = rand_f64()
+    let n2 = rand_normal()
+    let k2 = rand_int(100)
+    assert approx_eq(a1, a2, 1e-12), "rand_f64 deterministic"
+    assert approx_eq(n1, n2, 1e-12), "rand_normal deterministic"
+    assert k1 == k2, "rand_int deterministic"
+    assert a1 >= 0.0 && a1 < 1.0, "rand_f64 bounds"
+    assert k1 >= 0 && k1 < 100, "rand_int bounds"
+    println("prng_ok")
+}
+"#;
+    let out = compile_and_run_native("prng_det", src);
+    assert_eq!(out, "prng_ok");
+}
+
+#[test]
+fn end_to_end_table_and_vec_params_and_direct_col_index() {
+    let src = r#"
+soa struct Param {
+    w: f64
+    g: f64
+    tag: i64
+}
+fn add_grad(mut p: Table<Param>, i: i64, val: f64) {
+    p[i].g += val
+}
+fn apply_step(mut p: Table<Param>, lr: f64) {
+    sweep parallel row in p {
+        row.w -= lr * row.g
+        row.g = 0.0
+    }
+}
+fn dot(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..a.len() {
+        acc += a[i] * b[i]
+    }
+    return acc
+}
+fn main() {
+    let ps = Table.with_capacity<Param>(4)
+    for i in 0..4 {
+        ps.push(Param { w: 10.0, g: 0.0, tag: i })
+    }
+    add_grad(mut ps, 1, 2.0)
+    add_grad(mut ps, 1, 3.0)
+    apply_step(mut ps, 0.5)
+    let x = vec_zeros_f64(3)
+    let y = vec_zeros_f64(3)
+    vec_fill_f64(mut x, 2.0)
+    vec_fill_f64(mut y, 3.0)
+    let d = dot(x, y)
+    println("${fmt_f64(ps[1].w, 2)}|${fmt_f64(ps[1].g, 2)}|${fmt_f64(d, 1)}")
+}
+"#;
+    let out = compile_and_run_native("table_vec_params", src);
+    assert_eq!(out, "7.50|0.00|18.0");
+}
+
+#[test]
+fn end_to_end_cli_strings_and_f64_checkpoint() {
+    let tmp_bin = std::env::temp_dir()
+        .join(format!("kolvyr_ut_ckpt_{}.bin", std::process::id()))
+        .to_string_lossy()
+        .replace('\\', "/");
+    let src = format!(
+        r#"
+fn main() {{
+    let joined = str_concat("micro", "gpt")
+    assert str_eq(joined, "microgpt"), "str_eq"
+    assert str_starts_with(joined, "mic"), "str_starts_with"
+    assert parse_i64("42") == 42, "parse_i64"
+    assert approx_eq(parse_f64("0.25"), 0.25, 1e-9), "parse_f64"
+
+    let w = vec_zeros_f64(3)
+    w[0] = 1.5
+    w[1] = -2.25
+    w[2] = 3.75
+    let ok = write_f64_file("{tmp_bin}", w)
+    assert ok, "write_f64_file"
+    let r = read_f64_file("{tmp_bin}")
+    assert r.len() == 3, "read_f64_file len"
+    assert approx_eq(r[0], 1.5, 1e-12), "r[0]"
+    assert approx_eq(r[1], -2.25, 1e-12), "r[1]"
+    assert approx_eq(r[2], 3.75, 1e-12), "r[2]"
+    println("cli_ckpt_ok")
+}}
+"#
+    );
+    let out = compile_and_run_native("cli_ckpt", &src);
+    let _ = fs::remove_file(&tmp_bin);
+    assert_eq!(out, "cli_ckpt_ok");
+}
+
+#[test]
+fn strict_move_on_assign_rejects_reuse() {
+    let src = r#"
+fn main() {
+    let a = vec_zeros_f64(4)
+    let b = a
+    println("${a.len()}")
+    println("${b.len()}")
+}
+"#;
+    let err = compile_and_check(src).unwrap_err();
+    assert!(err.contains("E0301"), "expected E0301 strict move-on-assign, got: {}", err);
+}
+
+#[test]
+fn recursive_raii_struct_destructor_and_clone() {
+    let src = r#"
+struct Inner {
+    vals: Vec<f64>
+    label: str
+}
+struct Outer {
+    inner: Inner
+    id: i64
+}
+fn main() {
+    let v = vec_zeros_f64(4)
+    v[0] = 42.0
+    let v_copy = v.clone()
+    let inn = Inner { vals: v, label: str_concat("hi", "!") }
+    let out = Outer { inner: inn, id: 7 }
+    println("${out.id}|${fmt_f64(out.inner.vals[0], 1)}|${fmt_f64(v_copy[0], 1)}|${out.inner.label}")
+}
+"#;
+    let (_, _, c) = compile_and_check(src).expect("should compile cleanly");
+    assert!(c.contains("S_Inner_free"), "expected recursive destructor S_Inner_free");
+    assert!(c.contains("S_Outer_free"), "expected recursive destructor S_Outer_free");
+    let out = compile_and_run_native("raii_struct", src);
+    assert_eq!(out, "7|42.0|42.0|hi!");
+}
+
+#[test]
+fn multifile_import_and_alias_and_cycle_detection() {
+    let dir = std::env::temp_dir().join(format!("kolvyr_mod_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("helper.kvr");
+    let main_f = dir.join("main.kvr");
+    fs::write(&lib, "pub fn triple(x: i64) -> i64 { return x * 3 }\n").unwrap();
+    fs::write(&main_f, "import \"helper.kvr\" as h\nfn main() { println(\"${h.triple(7)}\") }\n").unwrap();
+
+    let (mut prog, _) = loader::load_program(&main_f).expect("load_program should succeed");
+    mono::monomorphize(&mut prog);
+    let env = sema::check(&mut prog).expect("sema should succeed");
+    let c = codegen::emit_c(&prog, &env, false);
+    let tmp_c = dir.join("out.c");
+    let tmp_exe = dir.join("out.exe");
+    fs::write(&tmp_c, &c).unwrap();
+    toolchain::compile_c(&tmp_c, &tmp_exe, &toolchain::CompileOptions { release: false, vec_report: false }).unwrap();
+    let out = Command::new(&tmp_exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "21");
+
+    // Circular import check
+    let cyc_a = dir.join("a.kvr");
+    let cyc_b = dir.join("b.kvr");
+    fs::write(&cyc_a, "import \"b.kvr\"\nfn fa() -> i64 { return 1 }\n").unwrap();
+    fs::write(&cyc_b, "import \"a.kvr\"\nfn fb() -> i64 { return 2 }\n").unwrap();
+    let err = loader::load_program(&cyc_a).unwrap_err();
+    assert!(err.contains("E0701"), "expected E0701 circular import, got: {}", err);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn generics_map_closures_and_result_try() {
+    let src = r#"
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+fn max_of<T>(a: T, b: T) -> T {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(x)
+}
+
+fn safe_div(a: i64, b: i64) -> Result<i64, str> {
+    if b == 0 {
+        return .Err("divide by zero")
+    }
+    return .Ok(a / b)
+}
+
+fn compute(a: i64, b: i64) -> Result<i64, str> {
+    let q = safe_div(a, b)?
+    return .Ok(q + 10)
+}
+
+fn main() {
+    let p = Pair<i64, f64> { first: max_of<i64>(3, 9), second: max_of<f64>(1.5, 4.25) }
+    let m = Map.new<str, i64>()
+    m.set("alpha", 100)
+    m.set("beta", 200)
+    let has_a = m.contains("alpha")
+    let val_b = m.get_or("beta", 0)
+    let _ = m.remove("alpha")
+
+    let factor: i64 = 3
+    let mul = |x: i64| -> i64 { x * factor }
+    let clo_res = apply(mul, 7)
+
+    let ok_val = compute(20, 4).unwrap_or(-1)
+    let err_flag = compute(20, 0).is_err()
+
+    println("${p.first}|${fmt_f64(p.second, 2)}|${has_a}|${val_b}|${m.len()}|${clo_res}|${ok_val}|${err_flag}")
+}
+"#;
+    let out = compile_and_run_native("v02_features", src);
+    assert_eq!(out, "9|4.25|true|200|1|21|15|true");
+}
+
+#[test]
+fn native_blas_and_cuda_emission() {
+    let src = r#"
+soa struct VecRow {
+    x: f64
+    y: f64
+    cold1: f64
+    cold2: f64
+}
+fn main() {
+    let a = vec_zeros_f64(4)
+    let b = vec_zeros_f64(4)
+    let c = vec_zeros_f64(4)
+    a[0] = 1.0; a[1] = 2.0; a[2] = 3.0; a[3] = 4.0
+    b[0] = 5.0; b[1] = 6.0; b[2] = 7.0; b[3] = 8.0
+    // 2x2 matrix multiply: [[1,2],[3,4]] @ [[5,6],[7,8]] = [[19,22],[43,50]]
+    blas_gemm(a, b, mut c, 2, 2, 2)
+    let d = blas_dot(a, b, 4)
+
+    let rows = Table.with_capacity<VecRow>(16)
+    for i in 0..16 {
+        rows.push(VecRow { x: 1.0, y: 2.0, cold1: 0.0, cold2: 0.0 })
+    }
+    sweep r in rows {
+        r.x += r.y * 3.0
+    }
+    println("${fmt_f64(c[0], 0)}|${fmt_f64(c[1], 0)}|${fmt_f64(c[2], 0)}|${fmt_f64(c[3], 0)}|${fmt_f64(d, 0)}")
+}
+"#;
+    let out = compile_and_run_native("blas_test", src);
+    assert_eq!(out, "19|22|43|50|70");
+
+    // Verify CUDA/cuBLAS .cu emitter produces valid GPU kernel + cublasDgemm + hot-column-only copies
+    let mut prog = parser::parse(src).unwrap();
+    let env = sema::check(&mut prog).unwrap();
+    let _ = soa_opt::optimize_and_plan(&mut prog, &env);
+    let cu = cuda_gen::emit_cuda(&prog, &env);
+    assert!(cu.contains("cublasDgemm"), "expected cublasDgemm in .cu");
+    assert!(cu.contains("__global__ void kolvyr_gpu_sweep_0"), "expected GPU sweep kernel");
+    assert!(cu.contains("d_x") && cu.contains("d_y"), "expected hot columns on GPU");
+    assert!(!cu.contains("d_cold1"), "cold column must NOT be copied to GPU!");
+}
+
+// ---------------------------------------------------------------------------
+// Kolvyr v0.3 Phase 1 — Formal Verification & SMT Tests (16 new proof tests)
+// ---------------------------------------------------------------------------
+
+fn run_verify(src: &str, strict: bool) -> verify::VerifyReport {
+    let mut prog = parser::parse(src).expect("parse should succeed");
+    mono::monomorphize(&mut prog);
+    let env = sema::check(&mut prog).expect("sema should succeed");
+    let _ = soa_opt::optimize_and_plan(&mut prog, &env);
+    verify::verify_program(&prog, &env, strict)
+}
+
+#[test]
+fn verify_multi_clause_requires_ensures_proved() {
+    let src = r#"
+pure fn clamp_pos(x: i64, hi: i64) -> i64
+    requires { x >= 0 }
+    requires { hi >= x }
+    ensures { r => r >= 0 }
+    ensures { r => r <= hi }
+{
+    return x
+}
+"#;
+    let rep = run_verify(src, true);
+    assert_eq!(rep.disproved, 0, "diags: {:?}", rep.diagnostics);
+    assert_eq!(rep.unknown, 0, "diags: {:?}", rep.diagnostics);
+    assert!(rep.proved >= 2);
+    assert!(rep.functions[0].verified);
+}
+
+#[test]
+fn verify_disproved_postcondition_e0801_counterexample() {
+    let src = r#"
+pure fn buggy_inc(x: i64) -> i64
+    ensures { r => r >= 0 }
+{
+    return x + 1
+}
+"#;
+    let rep = run_verify(src, true);
+    assert_eq!(rep.disproved, 1);
+    let d = rep.diagnostics.iter().find(|d| d.code == "E0801").expect("expected E0801");
+    let note = d.note.as_deref().unwrap_or("");
+    assert!(note.contains("counterexample:"), "expected counterexample note, got: {}", note);
+    assert!(note.contains("x = -"), "expected negative counterexample for x, got: {}", note);
+}
+
+#[test]
+fn verify_disproved_div_by_zero_e0803_counterexample() {
+    let src = r#"
+pure fn bad_div(a: i64, denom: i64) -> i64 {
+    return a / denom
+}
+"#;
+    let rep = run_verify(src, true);
+    assert_eq!(rep.disproved, 1);
+    let d = rep.diagnostics.iter().find(|d| d.code == "E0803").expect("expected E0803");
+    let note = d.note.as_deref().unwrap_or("");
+    assert!(note.contains("denom = 0"), "expected denom = 0 counterexample, got: {}", note);
+}
+
+#[test]
+fn verify_proved_guarded_div_by_zero() {
+    let src = r#"
+pure fn safe_div(a: i64, b: i64) -> i64
+    requires { b != 0 }
+{
+    return a / b
+}
+"#;
+    let rep = run_verify(src, true);
+    assert_eq!(rep.disproved, 0, "diags: {:?}", rep.diagnostics);
+    assert_eq!(rep.unknown, 0, "diags: {:?}", rep.diagnostics);
+    assert!(rep.proved >= 1);
+}
+
+#[test]
+fn verify_disproved_callsite_precondition_e0802() {
+    let src = r#"
+pure fn need_pos(x: i64) -> i64
+    requires { x > 0 }
+{
+    return x
+}
+pure fn bad_caller(n: i64) -> i64 {
+    return need_pos(n)
+}
+"#;
+    let rep = run_verify(src, true);
+    assert!(rep.disproved >= 1);
+    let d = rep.diagnostics.iter().find(|d| d.code == "E0802").expect("expected E0802");
+    assert!(d.note.as_deref().unwrap_or("").contains("n ="), "expected counterexample for n: {:?}", d.note);
+}
+
+#[test]
+fn verify_chained_ensures_proves_sqrt_domain() {
+    let src = r#"
+pure fn square_nonneg(x: f64) -> f64
+    ensures { r => r >= 0.0 }
+{
+    return x * x
+}
+pure fn mag(x: f64) -> f64 {
+    let s = square_nonneg(x)
+    return sqrt(s)
+}
+"#;
+    let rep = run_verify(src, true);
+    assert_eq!(rep.disproved, 0, "diags: {:?}", rep.diagnostics);
+    assert_eq!(rep.unknown, 0, "diags: {:?}", rep.diagnostics);
+    assert!(rep.proved >= 2);
+}
+
+#[test]
+fn verify_old_mut_struct_proved_and_disproved() {
+    let ok_src = r#"
+struct Account {
+    balance: i64
+}
+pure fn withdraw(mut account: Account, amount: i64)
+    requires { amount >= 0 }
+    requires { account.balance >= amount }
+    ensures { _ => account.balance == old(account.balance) - amount }
+    ensures { _ => account.balance >= 0 }
+{
+    account.balance = account.balance - amount
+}
+"#;
+    let rep_ok = run_verify(ok_src, true);
+    assert_eq!(rep_ok.disproved, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert_eq!(rep_ok.unknown, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert!(rep_ok.proved >= 2);
+
+    let bad_src = r#"
+struct Account {
+    balance: i64
+}
+pure fn buggy_withdraw(mut account: Account, amount: i64)
+    requires { amount >= 0 }
+    requires { account.balance >= amount }
+    ensures { _ => account.balance == old(account.balance) - amount }
+{
+    account.balance = account.balance - amount - 1
+}
+"#;
+    let rep_bad = run_verify(bad_src, true);
+    assert!(rep_bad.disproved >= 1);
+    assert!(rep_bad.diagnostics.iter().any(|d| d.code == "E0801"), "expected E0801 for broken old() contract");
+}
+
+#[test]
+fn verify_pure_rejects_io_and_needs_e0405() {
+    let src_io = r#"
+pure fn leaky(x: i64) -> i64 {
+    println("${x}")
+    return x
+}
+"#;
+    let err_io = compile_and_check(src_io).unwrap_err();
+    assert!(err_io.contains("E0405"), "expected E0405 for println inside pure fn, got: {}", err_io);
+
+    let src_needs = r#"
+service Net { fn get() -> i64 }
+pure fn bad() -> i64 needs { Net } {
+    return Net.get()
+}
+"#;
+    let err_needs = compile_and_check(src_needs).unwrap_err();
+    assert!(err_needs.contains("E0405"), "expected E0405 for needs inside pure fn, got: {}", err_needs);
+}
+
+#[test]
+fn verify_bounds_proved_and_off_by_one_disproved() {
+    let ok_src = r#"
+pure fn sum_vec(v: Vec<f64>) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..v.len() {
+        acc += v[i]
+    }
+    return acc
+}
+"#;
+    let rep_ok = run_verify(ok_src, true);
+    assert_eq!(rep_ok.disproved, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert_eq!(rep_ok.unknown, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert!(rep_ok.proved >= 1);
+
+    let bad_src = r#"
+pure fn oob_sum(v: Vec<f64>) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..=v.len() {
+        acc += v[i]
+    }
+    return acc
+}
+"#;
+    let rep_bad = run_verify(bad_src, true);
+    assert!(rep_bad.disproved >= 1);
+    assert!(rep_bad.diagnostics.iter().any(|d| d.code == "E0803"), "expected E0803 for off-by-one 0..=v.len()");
+}
+
+#[test]
+fn verify_sqrt_and_log_domains() {
+    let ok_src = r#"
+pure fn safe_math(x: f64) -> f64
+    requires { x > 0.0 }
+{
+    return sqrt(x) + log(x)
+}
+"#;
+    let rep_ok = run_verify(ok_src, true);
+    assert_eq!(rep_ok.disproved, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert_eq!(rep_ok.unknown, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert!(rep_ok.proved >= 2);
+
+    let bad_sqrt = r#"
+pure fn bad_sqrt(x: f64) -> f64 {
+    return sqrt(x)
+}
+"#;
+    let rep_sq = run_verify(bad_sqrt, true);
+    assert!(rep_sq.disproved >= 1);
+    let note_sq = rep_sq.diagnostics.iter().find(|d| d.code == "E0803").unwrap().note.clone().unwrap_or_default();
+    assert!(note_sq.contains("x = -"), "expected negative x counterexample for sqrt, got: {}", note_sq);
+
+    let bad_log = r#"
+pure fn bad_log(x: f64) -> f64
+    requires { x >= 0.0 }
+{
+    return log(x)
+}
+"#;
+    let rep_lg = run_verify(bad_log, true);
+    assert!(rep_lg.disproved >= 1);
+    let note_lg = rep_lg.diagnostics.iter().find(|d| d.code == "E0803").unwrap().note.clone().unwrap_or_default();
+    assert!(note_lg.contains("x = 0"), "expected x = 0 counterexample for log, got: {}", note_lg);
+}
+
+#[test]
+fn verify_forall_sweep_proves_zero_nans_and_catches_missing() {
+    let ok_src = r#"
+soa struct Particle {
+    vx: f64
+    fx: f64
+    mass: f64
+    pad: f64
+}
+pure fn step(mut tbl: Table<Particle>, dt: f64)
+    requires { dt > 0.0 }
+    requires { forall p in tbl: p.mass > 0.0 }
+{
+    sweep parallel p in tbl {
+        p.vx += (p.fx / p.mass) * dt
+        p.vx += sqrt(p.mass)
+    }
+}
+"#;
+    let rep_ok = run_verify(ok_src, true);
+    assert_eq!(rep_ok.disproved, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert_eq!(rep_ok.unknown, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert!(rep_ok.proved >= 2, "expected div and sqrt proved via forall");
+
+    let bad_src = r#"
+soa struct Particle {
+    vx: f64
+    fx: f64
+    mass: f64
+    pad: f64
+}
+pure fn bad_step(mut tbl: Table<Particle>, dt: f64)
+    requires { dt > 0.0 }
+{
+    sweep parallel p in tbl {
+        p.vx += (p.fx / p.mass) * dt
+    }
+}
+"#;
+    let rep_bad = run_verify(bad_src, true);
+    assert!(rep_bad.disproved >= 1);
+    let note = rep_bad.diagnostics.iter().find(|d| d.code == "E0803").unwrap().note.clone().unwrap_or_default();
+    assert!(note.contains("p.mass = 0"), "expected p.mass = 0 counterexample, got: {}", note);
+}
+
+#[test]
+fn verify_loop_invariant_proved_and_broken_e0804() {
+    let ok_src = r#"
+pure fn count_up(n: i64) -> i64
+    requires { n >= 0 }
+{
+    let i: i64 = 0
+    while i < n
+        invariant { i >= 0 }
+        invariant { i <= n }
+    {
+        i += 1
+    }
+    return i
+}
+"#;
+    let rep_ok = run_verify(ok_src, true);
+    assert_eq!(rep_ok.disproved, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert_eq!(rep_ok.unknown, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert!(rep_ok.proved >= 4);
+
+    let bad_entry = r#"
+pure fn bad_entry(n: i64) -> i64 {
+    let i: i64 = -1
+    while i < n
+        invariant { i >= 0 }
+    {
+        i += 1
+    }
+    return i
+}
+"#;
+    let rep_be = run_verify(bad_entry, true);
+    assert!(rep_be.diagnostics.iter().any(|d| d.code == "E0804"), "expected E0804 on broken entry invariant");
+
+    let bad_step = r#"
+pure fn bad_step(n: i64) -> i64
+    requires { n >= 0 }
+{
+    let i: i64 = 0
+    while i < n
+        invariant { i >= 0 }
+        invariant { i <= n }
+    {
+        i += 2
+    }
+    return i
+}
+"#;
+    let rep_bs = run_verify(bad_step, true);
+    assert!(rep_bs.diagnostics.iter().any(|d| d.code == "E0804"), "expected E0804 on broken preservation invariant");
+}
+
+#[test]
+fn verify_int_overflow_detected_e0803() {
+    let src = r#"
+pure fn overflow_i32(x: i32) -> i32 {
+    let big: i32 = 2000000000
+    return big + x
+}
+"#;
+    let rep = run_verify(src, true);
+    assert!(rep.disproved >= 1, "expected i32 overflow disproved");
+    assert!(rep.diagnostics.iter().any(|d| d.code == "E0803"), "expected E0803 overflow");
+}
+
+#[test]
+fn smtlib2_emission_and_z3_model_parser() {
+    let mut decls = std::collections::BTreeMap::new();
+    decls.insert("account.balance".into(), smt::Sort::Int);
+    decls.insert("amount".into(), smt::Sort::Int);
+    let mut display_vars = std::collections::BTreeSet::new();
+    display_vars.insert("account.balance".into());
+    display_vars.insert("amount".into());
+    let ob = smt::Obligation {
+        id: "t1".into(),
+        fn_name: "withdraw".into(),
+        kind: smt::VcKind::Postcondition,
+        description: "balance >= 0".into(),
+        span: crate::span::Span::default(),
+        assumptions: vec![smt::Formula::cmp(
+            smt::CmpOp::Ge,
+            smt::Term::Var("amount".into(), smt::Sort::Int),
+            smt::Term::IntConst(0),
+        )],
+        goal: smt::Formula::cmp(
+            smt::CmpOp::Ge,
+            smt::Term::Sub(
+                Box::new(smt::Term::Var("account.balance".into(), smt::Sort::Int)),
+                Box::new(smt::Term::Var("amount".into(), smt::Sort::Int)),
+            ),
+            smt::Term::IntConst(0),
+        ),
+        decls,
+        display_vars,
+    };
+    let (script, rev) = smt::emit_smtlib2(&ob);
+    assert!(script.contains("(set-logic QF_LIA)"), "script: {}", script);
+    assert!(script.contains("(check-sat)"));
+    assert!(script.contains("(get-model)"));
+
+    let unsat_res = smt::parse_z3_output("unsat\n", &rev);
+    assert!(matches!(unsat_res, smt::ProofStatus::Proved { engine: "z3" }));
+
+    let sat_out = "sat\n(model\n  (define-fun account__balance () Int (- 1))\n  (define-fun amount () Int 5)\n)\n";
+    match smt::parse_z3_output(sat_out, &rev) {
+        smt::ProofStatus::Disproved { engine, counterexample } => {
+            assert_eq!(engine, "z3");
+            assert_eq!(counterexample.get("account.balance").map(String::as_str), Some("-1"));
+            assert_eq!(counterexample.get("amount").map(String::as_str), Some("5"));
+        }
+        other => panic!("expected Disproved, got {:?}", other),
+    }
+}
+
+#[test]
+fn verified_elide_checks_strips_runtime_overhead() {
+    let src = r#"
+pure fn safe_get(v: Vec<f64>, n: i64) -> f64
+    requires { n >= 0 }
+    requires { n <= v.len() }
+{
+    let acc: f64 = 0.0
+    for i in 0..n
+        invariant { i >= 0 }
+    {
+        acc += v[i]
+    }
+    return acc
+}
+fn main() {
+    let v = vec_zeros_f64(4)
+    v[0] = 2.0; v[1] = 3.0; v[2] = 5.0; v[3] = 7.0
+    println("${fmt_f64(safe_get(v, 4), 1)}")
+}
+"#;
+    let mut prog = parser::parse(src).unwrap();
+    mono::monomorphize(&mut prog);
+    let env = sema::check(&mut prog).unwrap();
+    let _ = soa_opt::optimize_and_plan(&mut prog, &env);
+    let vr = verify::verify_program(&prog, &env, true);
+    let vset = verify::verified_fn_set(&vr);
+    assert!(vset.contains("safe_get"), "safe_get should be verified: {:?}", vr.diagnostics);
+
+    let c_checked = codegen::emit_c_with_opts(
+        &prog,
+        &env,
+        &codegen::CodegenOptions { test_mode: false, elide_verified: false, verified_fns: vset.clone() },
+    );
+    let c_elided = codegen::emit_c_with_opts(
+        &prog,
+        &env,
+        &codegen::CodegenOptions { test_mode: false, elide_verified: true, verified_fns: vset },
+    );
+    assert!(c_elided.contains("[VERIFIED] runtime contracts & bounds checks elided"));
+    assert!(
+        c_checked.matches("kolvyr_check_idx(").count() > c_elided.matches("kolvyr_check_idx(").count(),
+        "expected verified elision to remove bounds checks"
+    );
+
+    // Execute elided binary natively
+    let tmp_c = std::env::temp_dir().join(format!("kolvyr_ut_elided_{}.c", std::process::id()));
+    let tmp_exe = std::env::temp_dir().join(format!("kolvyr_ut_elided_{}.exe", std::process::id()));
+    fs::write(&tmp_c, &c_elided).unwrap();
+    toolchain::compile_c(&tmp_c, &tmp_exe, &toolchain::CompileOptions { release: true, vec_report: false }).unwrap();
+    let out = Command::new(&tmp_exe).output().unwrap();
+    let _ = fs::remove_file(&tmp_c);
+    let _ = fs::remove_file(&tmp_exe);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "17.0");
+}
+
+#[test]
+fn end_to_end_v03_verified_contracts_native() {
+    let src = r#"
+soa struct MassBody {
+    vx: f64
+    fx: f64
+    mass: f64
+    pad: f64
+}
+struct Wallet {
+    balance: i64
+}
+pure fn charge(mut w: Wallet, amt: i64)
+    requires { amt >= 0 }
+    requires { w.balance >= amt }
+    ensures { _ => w.balance == old(w.balance) - amt }
+    ensures { _ => w.balance >= 0 }
+{
+    w.balance = w.balance - amt
+}
+pure fn accelerate(mut tbl: Table<MassBody>, dt: f64)
+    requires { dt > 0.0 }
+    requires { forall b in tbl: b.mass > 0.0 }
+{
+    sweep parallel b in tbl {
+        b.vx += (b.fx / b.mass) * dt
+    }
+}
+fn main() {
+    let w = Wallet { balance: 50 }
+    charge(mut w, 20)
+    let bs = Table.with_capacity<MassBody>(4)
+    for i in 0..4 {
+        bs.push(MassBody { vx: 1.0, fx: 6.0, mass: 2.0, pad: 0.0 })
+    }
+    accelerate(mut bs, 0.5)
+    println("${w.balance}|${fmt_f64(bs[0].vx, 1)}")
+}
+"#;
+    let out = compile_and_run_native("v03_native", src);
+    assert_eq!(out, "30|2.5");
+}
+
+#[test]
+fn verify_forall_loop_push_soundness() {
+    let ok_src = r#"
+soa struct Particle {
+    vx: f64
+    fx: f64
+    mass: f64
+    pad: f64
+}
+pure fn step(mut tbl: Table<Particle>, dt: f64)
+    requires { dt > 0.0 }
+    requires { forall p in tbl: p.mass > 0.0 }
+{
+    sweep parallel p in tbl {
+        p.vx += (p.fx / p.mass) * dt
+    }
+}
+fn caller_ok() {
+    let tbl = Table.with_capacity<Particle>(8)
+    for i in 0..8 {
+        tbl.push(Particle { vx: 0.0, fx: 1.0, mass: 2.0, pad: 0.0 })
+    }
+    step(mut tbl, 0.5)
+}
+"#;
+    let rep_ok = run_verify(ok_src, true);
+    assert_eq!(rep_ok.disproved, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert_eq!(rep_ok.unknown, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert!(rep_ok.functions.iter().all(|f| f.verified));
+
+    let bad_src = r#"
+soa struct Particle {
+    vx: f64
+    fx: f64
+    mass: f64
+    pad: f64
+}
+pure fn step(mut tbl: Table<Particle>, dt: f64)
+    requires { dt > 0.0 }
+    requires { forall p in tbl: p.mass > 0.0 }
+{
+    sweep parallel p in tbl {
+        p.vx += (p.fx / p.mass) * dt
+    }
+}
+fn caller_bad() {
+    let tbl = Table.with_capacity<Particle>(8)
+    for i in 0..8 {
+        tbl.push(Particle { vx: 0.0, fx: 1.0, mass: 0.0, pad: 0.0 })
+    }
+    step(mut tbl, 0.5)
+}
+"#;
+    let rep_bad = run_verify(bad_src, true);
+    assert!(rep_bad.disproved >= 1, "expected zero-mass push in loop to be disproved");
+    assert!(rep_bad.diagnostics.iter().any(|d| d.code == "E0802"), "expected E0802, got: {:?}", rep_bad.diagnostics);
+}
+
+#[test]
+fn verify_live_z3_nonlinear_proof_and_counterexample() {
+    assert!(smt::z3_available(), "Z3 should be installed at C:\\Users\\Ronak\\tools\\z3\\bin\\z3.exe or on PATH");
+
+    // 1. Direct Z3 unsat/sat check
+    let mut decls = std::collections::BTreeMap::new();
+    decls.insert("x".into(), smt::Sort::Real);
+    decls.insert("y".into(), smt::Sort::Real);
+    let mut disp = std::collections::BTreeSet::new();
+    disp.insert("x".into());
+    disp.insert("y".into());
+    let x = smt::Term::Var("x".into(), smt::Sort::Real);
+    let y = smt::Term::Var("y".into(), smt::Sort::Real);
+    let quad = smt::Term::Add(
+        Box::new(smt::Term::Sub(
+            Box::new(smt::Term::Mul(Box::new(x.clone()), Box::new(x.clone()))),
+            Box::new(smt::Term::Mul(
+                Box::new(smt::Term::RealConst(2.0)),
+                Box::new(smt::Term::Mul(Box::new(x.clone()), Box::new(y.clone()))),
+            )),
+        )),
+        Box::new(smt::Term::Mul(Box::new(y.clone()), Box::new(y.clone()))),
+    );
+    let ob_unsat = smt::Obligation {
+        id: "z3_unsat".into(),
+        fn_name: "am_gm".into(),
+        kind: smt::VcKind::Postcondition,
+        description: "x^2 - 2xy + y^2 >= 0".into(),
+        span: crate::span::Span::default(),
+        assumptions: vec![],
+        goal: smt::Formula::cmp(smt::CmpOp::Ge, quad, smt::Term::RealConst(0.0)),
+        decls: decls.clone(),
+        display_vars: disp.clone(),
+    };
+    let res_unsat = smt::run_z3(&ob_unsat).expect("z3 should run");
+    assert!(matches!(res_unsat, smt::ProofStatus::Proved { engine: "z3" }), "expected z3 unsat, got: {:?}", res_unsat);
+
+    let ob_sat = smt::Obligation {
+        id: "z3_sat".into(),
+        fn_name: "bad_quad".into(),
+        kind: smt::VcKind::Postcondition,
+        description: "x*y - 1 > 0".into(),
+        span: crate::span::Span::default(),
+        assumptions: vec![],
+        goal: smt::Formula::cmp(
+            smt::CmpOp::Gt,
+            smt::Term::Sub(Box::new(smt::Term::Mul(Box::new(x), Box::new(y))), Box::new(smt::Term::RealConst(1.0))),
+            smt::Term::RealConst(0.0),
+        ),
+        decls,
+        display_vars: disp,
+    };
+    let res_sat = smt::run_z3(&ob_sat).expect("z3 should run");
+    match res_sat {
+        smt::ProofStatus::Disproved { engine, counterexample } => {
+            assert_eq!(engine, "z3");
+            assert!(!counterexample.is_empty(), "expected non-empty z3 counterexample");
+        }
+        other => panic!("expected z3 Disproved, got: {:?}", other),
+    }
+
+    // 2. End-to-end Kolvyr verifier fallback to live Z3 for nonlinear identity
+    let src_ok = r#"
+pure fn am_gm(x: f64, y: f64) -> f64
+    ensures { r => r >= 0.0 }
+{
+    return x * x - 2.0 * x * y + y * y
+}
+"#;
+    let rep_ok = run_verify(src_ok, true);
+    assert_eq!(rep_ok.disproved, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert_eq!(rep_ok.unknown, 0, "diags: {:?}", rep_ok.diagnostics);
+    assert!(rep_ok.functions[0].verified);
+    assert!(
+        rep_ok.functions[0]
+            .obligations
+            .iter()
+            .any(|o| matches!(o.status, smt::ProofStatus::Proved { engine: "z3" })),
+        "expected nonlinear identity to be proved by z3, got: {:?}",
+        rep_ok.functions[0].obligations
+    );
+
+    let src_bad = r#"
+pure fn bad_quad(x: i64, y: i64) -> i64
+    ensures { r => r > 0 }
+{
+    return x * y - 1
+}
+"#;
+    let rep_bad = run_verify(src_bad, true);
+    assert_eq!(rep_bad.disproved, 1, "diags: {:?}", rep_bad.diagnostics);
+    let note = rep_bad.diagnostics[0].note.as_deref().unwrap_or("");
+    assert!(note.contains("counterexample:"), "expected counterexample note, got: {}", note);
+}

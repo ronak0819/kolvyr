@@ -1,0 +1,61 @@
+// Kolvyr Effects & Deterministic Testing (inspired by Blood's needs/provide)
+// Run with: kolvyr test examples/effects_test.kvr
+
+service Clock {
+    fn now_ms() -> i64
+}
+
+service PriceFeed {
+    fn quote(ticker_id: i64) -> f64
+}
+
+layer Clock.Fixed: Clock {
+    fn now_ms() -> i64 {
+        return 1700000000
+    }
+}
+
+layer PriceFeed.Stub: PriceFeed {
+    fn quote(ticker_id: i64) -> f64 {
+        if ticker_id == 1 {
+            return 185.50
+        }
+        return 42.25
+    }
+}
+
+layer PriceFeed.CrashTest: PriceFeed {
+    fn quote(ticker_id: i64) -> f64 {
+        return 92.75
+    }
+}
+
+fn compute_order_value(ticker_id: i64, qty: f64) -> f64 needs { Clock, PriceFeed } {
+    let ts = Clock.now_ms()
+    assert ts > 0, "clock must be positive"
+    return PriceFeed.quote(ticker_id) * qty
+}
+
+test "order value uses provided Stub price feed" {
+    provide { Clock.Fixed, PriceFeed.Stub } {
+        let total = compute_order_value(1, 10.0)
+        assert approx_eq(total, 1855.0, 1e-6), "expected 1855.0"
+        let other = compute_order_value(2, 4.0)
+        assert approx_eq(other, 169.0, 1e-6), "expected 169.0"
+    }
+}
+
+test "swapping layer changes behavior with zero code change" {
+    provide { Clock.Fixed, PriceFeed.CrashTest } {
+        let total = compute_order_value(1, 10.0)
+        assert approx_eq(total, 927.5, 1e-6), "expected 927.5 under CrashTest"
+    }
+}
+
+test "deterministic math invariants" {
+    let acc: i64 = 0
+    for i in 1..=100 {
+        acc += i
+    }
+    assert acc == 5050, "gauss sum must equal 5050"
+}

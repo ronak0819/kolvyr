@@ -1,0 +1,66 @@
+// Real-World Kolvyr Use Case: 1,000,000-Row Market Tick Analytics Engine
+// Demonstrates SoA hot-column pruning, adjacent sweep fusion & parallel reductions.
+
+soa struct Tick {
+    price: f64
+    bid: f64
+    ask: f64
+    volume: f64
+    spread: f64
+    notional: f64
+    symbol_id: i64
+    exchange_id: i64
+    seq: i64
+    ts_ns: i64
+    flags: i64
+    checksum: i64
+}
+
+fn main() {
+    let n: i64 = 1_000_000
+    let ticks = Table.with_capacity<Tick>(n)
+
+    for i in 0..n {
+        let base = 100.0 + to_f64(i % 500) * 0.05
+        let half_sp = 0.01 + to_f64(i % 7) * 0.005
+        ticks.push(Tick {
+            price: base,
+            bid: base - half_sp,
+            ask: base + half_sp,
+            volume: 10.0 + to_f64(i % 100),
+            spread: 0.0,
+            notional: 0.0,
+            symbol_id: i % 64,
+            exchange_id: i % 4,
+            seq: i,
+            ts_ns: 1700000000 + i * 1000,
+            flags: 0,
+            checksum: 0,
+        })
+    }
+
+    let t0 = time_ms()
+
+    // Adjacent sweeps auto-fused into one vectorized parallel pass over only 5 of 12 columns!
+    sweep parallel t in ticks {
+        t.spread = t.ask - t.bid
+    }
+    sweep parallel t in ticks {
+        t.notional = t.price * t.volume
+    }
+
+    let total_notional = sweep parallel t in ticks reduce sum { t.notional }
+    let total_volume = sweep parallel t in ticks reduce sum { t.volume }
+    let wide_spread_count = sweep parallel t in ticks where t.spread > 0.05 reduce count { 1 }
+    let max_spread = sweep parallel t in ticks reduce max { t.spread }
+
+    let elapsed = time_ms() - t0
+    let vwap = total_notional / total_volume
+
+    println("=== Kolvyr Market Tick Analytics (1M Ticks) ===")
+    println("Elapsed time:     ${fmt_f64(elapsed, 3)} ms")
+    println("VWAP:             ${fmt_f64(vwap, 4)}")
+    println("Max spread:       ${fmt_f64(max_spread, 4)}")
+    println("Wide spread (>5c): ${wide_spread_count} ticks")
+    println("Throughput:       ${fmt_f64(to_f64(n) / (elapsed * 1000.0), 1)} M ticks/sec")
+}

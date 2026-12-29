@@ -1,0 +1,160 @@
+// Head-to-Head Native Benchmark:
+// Traditional AoS `Vec<Particle>` (Blood / Rust / C++ default)
+//   vs
+// Kolvyr First-Class `soa struct Particle` + Auto-Fused SIMD `sweep`
+//   vs
+// Kolvyr `sweep parallel` (Multi-Core OpenMP + AVX2 SIMD + Hot-Column Pruning)
+//
+// Workload: 2,000,000 particles x 16 fields (128 B/row = 256 MB AoS footprint), 25 simulation steps.
+// Only 4 hot fields (`x`, `vx`, `mass`, `alive`) are read/written = 75% cache bandwidth eliminated!
+
+struct ParticleAoS {
+    x: f64
+    y: f64
+    z: f64
+    vx: f64
+    vy: f64
+    vz: f64
+    mass: f64
+    charge: f64
+    id: i64
+    kind: i64
+    alive: i64
+    age: f64
+    color_r: f64
+    color_g: f64
+    color_b: f64
+    color_a: f64
+}
+
+soa struct ParticleSoA {
+    x: f64
+    y: f64
+    z: f64
+    vx: f64
+    vy: f64
+    vz: f64
+    mass: f64
+    charge: f64
+    id: i64
+    kind: i64
+    alive: i64
+    age: f64
+    color_r: f64
+    color_g: f64
+    color_b: f64
+    color_a: f64
+}
+
+fn main() {
+    let n: i64 = 2_000_000
+    let steps: i64 = 25
+    let dt: f64 = 0.016
+    let gravity: f64 = 9.81
+
+    // 1. Allocate identical AoS and SoA datasets
+    let aos = Vec.new<ParticleAoS>()
+    aos.reserve(n)
+
+    let soa_st = Table.with_capacity<ParticleSoA>(n)
+    let soa_mt = Table.with_capacity<ParticleSoA>(n)
+
+    for i in 0..n {
+        let f = to_f64(i % 1000) * 0.001
+        let alive_flag: i64 = if (i % 5) != 0 { 1 } else { 0 }
+        aos.push(ParticleAoS {
+            x: f, y: f * 2.0, z: f * 3.0,
+            vx: 1.0 + f, vy: 0.5, vz: -0.25,
+            mass: 1.0 + f * 4.0, charge: 0.1,
+            id: i, kind: i % 8, alive: alive_flag,
+            age: 0.0,
+            color_r: 1.0, color_g: 0.5, color_b: 0.25, color_a: 1.0,
+        })
+        soa_st.push(ParticleSoA {
+            x: f, y: f * 2.0, z: f * 3.0,
+            vx: 1.0 + f, vy: 0.5, vz: -0.25,
+            mass: 1.0 + f * 4.0, charge: 0.1,
+            id: i, kind: i % 8, alive: alive_flag,
+            age: 0.0,
+            color_r: 1.0, color_g: 0.5, color_b: 0.25, color_a: 1.0,
+        })
+        soa_mt.push(ParticleSoA {
+            x: f, y: f * 2.0, z: f * 3.0,
+            vx: 1.0 + f, vy: 0.5, vz: -0.25,
+            mass: 1.0 + f * 4.0, charge: 0.1,
+            id: i, kind: i % 8, alive: alive_flag,
+            age: 0.0,
+            color_r: 1.0, color_g: 0.5, color_b: 0.25, color_a: 1.0,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Benchmark A: Traditional AoS Vec<ParticleAoS> (Blood/Rust baseline)
+    // ------------------------------------------------------------------
+    let t0 = time_ms()
+    for step in 0..steps {
+        for i in 0..n {
+            if aos[i].alive == 1 && aos[i].mass > 1.5 {
+                let p = aos[i]
+                p.vx += (gravity / p.mass) * dt
+                p.x += p.vx * dt
+                aos[i] = p
+            }
+        }
+    }
+    let aos_ms = time_ms() - t0
+    let aos_sum: f64 = 0.0
+    for i in 0..n {
+        aos_sum += aos[i].x
+    }
+
+    // ------------------------------------------------------------------
+    // Benchmark B: Kolvyr SoA Single-Thread Auto-Fused SIMD `sweep`
+    // ------------------------------------------------------------------
+    let t1 = time_ms()
+    for step in 0..steps {
+        // Adjacent sweeps are fused into ONE vectorized AVX2 pass by `soa_opt`
+        sweep p in soa_st where p.alive == 1 && p.mass > 1.5 {
+            p.vx += (gravity / p.mass) * dt
+        }
+        sweep p in soa_st where p.alive == 1 && p.mass > 1.5 {
+            p.x += p.vx * dt
+        }
+    }
+    let soa_st_ms = time_ms() - t1
+    let soa_st_sum = sweep p in soa_st reduce sum { p.x }
+
+    // ------------------------------------------------------------------
+    // Benchmark C: Kolvyr SoA Multi-Core `sweep parallel` (OpenMP + AVX2)
+    // ------------------------------------------------------------------
+    let t2 = time_ms()
+    for step in 0..steps {
+        sweep parallel p in soa_mt where p.alive == 1 && p.mass > 1.5 {
+            p.vx += (gravity / p.mass) * dt
+        }
+        sweep parallel p in soa_mt where p.alive == 1 && p.mass > 1.5 {
+            p.x += p.vx * dt
+        }
+    }
+    let soa_mt_ms = time_ms() - t2
+    let soa_mt_sum = sweep parallel p in soa_mt reduce sum { p.x }
+
+    let total_updates = to_f64(n) * to_f64(steps)
+    let aos_mops = total_updates / (aos_ms * 1000.0)
+    let st_mops = total_updates / (soa_st_ms * 1000.0)
+    let mt_mops = total_updates / (soa_mt_ms * 1000.0)
+    let st_speedup = aos_ms / soa_st_ms
+    let mt_speedup = aos_ms / soa_mt_ms
+
+    println("=== Kolvyr Native Benchmark: AoS Vec<T> vs SoA Columnar Sweeps ===")
+    println("Dataset: ${n} particles x 16 fields (128 B/row = 256 MB AoS) x ${steps} steps")
+    println("Hot columns: x, vx, mass, alive (4/16 fields, 32/128 B = 75.0% bandwidth saved)")
+    println("")
+    println("  AoS Vec<Particle> (baseline)     : ${fmt_f64(aos_ms, 2)} ms  | ${fmt_f64(aos_mops, 1)} M elem/s |   1.00x | checksum=${fmt_f64(aos_sum, 2)}")
+    println("  Kolvyr SoA sweep (1T AVX2 fused) : ${fmt_f64(soa_st_ms, 2)} ms  | ${fmt_f64(st_mops, 1)} M elem/s | ${fmt_f64(st_speedup, 2)}x | checksum=${fmt_f64(soa_st_sum, 2)}")
+    println("  Kolvyr SoA sweep parallel (MT)   : ${fmt_f64(soa_mt_ms, 2)} ms  | ${fmt_f64(mt_mops, 1)} M elem/s | ${fmt_f64(mt_speedup, 2)}x | checksum=${fmt_f64(soa_mt_sum, 2)}")
+    println("")
+    assert approx_eq(aos_sum, soa_st_sum, 1e-6), "single-thread SoA checksum mismatch!"
+    assert approx_eq(aos_sum, soa_mt_sum, 1e-6), "parallel SoA checksum mismatch!"
+    println("VERIFIED: All three checksums match within 1e-6 relative tolerance.")
+}

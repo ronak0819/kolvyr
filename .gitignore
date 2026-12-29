@@ -1,0 +1,6 @@
+/target
+*.exe
+*.o
+*.obj
+*.out
+*.pdb

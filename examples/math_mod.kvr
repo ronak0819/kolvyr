@@ -1,0 +1,9 @@
+// Shared module imported by examples/v02_showcase.kvr
+
+pub fn square(x: i64) -> i64 {
+    return x * x
+}
+
+pub fn scale_f64(x: f64, k: f64) -> f64 {
+    return x * k
+}

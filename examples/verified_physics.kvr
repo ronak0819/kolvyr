@@ -1,0 +1,89 @@
+// Kolvyr v0.3 Phase 1 — Formally Verified Physics & Account Showcase
+// Verify:  kolvyr verify examples/verified_physics.kvr --strict
+// Run:     kolvyr run --release --verified-elide-checks examples/verified_physics.kvr
+
+soa struct Particle {
+    x: f64
+    y: f64
+    vx: f64
+    vy: f64
+    mass: f64
+    fx: f64
+    fy: f64
+    pad: f64
+}
+
+struct Account {
+    balance: i64
+}
+
+// Multi-clause requires + ensures + old(...) on mut struct param
+pure fn withdraw(mut account: Account, amount: i64)
+    requires { amount >= 0 }
+    requires { account.balance >= amount }
+    ensures { _ => account.balance == old(account.balance) - amount }
+    ensures { _ => account.balance >= 0 }
+{
+    account.balance = account.balance - amount
+}
+
+// Pure math with guaranteed non-negative output for downstream sqrt(...)
+pure fn kinetic_term(v: f64) -> f64
+    ensures { r => r >= 0.0 }
+{
+    return v * v
+}
+
+pure fn speed_from_vel(v: f64) -> f64
+    ensures { r => r >= 0.0 }
+{
+    let k = kinetic_term(v)
+    return sqrt(k)
+}
+
+// Universal table contract proves ZERO div-by-zero & ZERO NaN inside parallel AVX2 sweep!
+pure fn integrate_particles(mut tbl: Table<Particle>, dt: f64)
+    requires { dt > 0.0 }
+    requires { forall p in tbl: p.mass > 0.0 }
+{
+    sweep parallel p in tbl {
+        p.vx += (p.fx / p.mass) * dt
+        p.vy += (p.fy / p.mass) * dt
+        p.x += p.vx * dt
+        p.y += p.vy * dt
+    }
+}
+
+// Loop invariant + automatic Vec bounds check elision
+pure fn sum_prefix(v: Vec<f64>, n: i64) -> f64
+    requires { n >= 0 }
+    requires { n <= v.len() }
+{
+    let acc: f64 = 0.0
+    for i in 0..n
+        invariant { i >= 0 }
+        invariant { i <= n }
+    {
+        acc += v[i]
+    }
+    return acc
+}
+
+fn main() {
+    let acct = Account { balance: 100 }
+    withdraw(mut acct, 35)
+
+    let spd = speed_from_vel(-3.0)
+
+    let ps = Table.with_capacity<Particle>(128)
+    for i in 0..128 {
+        ps.push(Particle { x: 0.0, y: 0.0, vx: 1.0, vy: 2.0, mass: 2.0, fx: 4.0, fy: 0.0, pad: 0.0 })
+    }
+    integrate_particles(mut ps, 0.5)
+
+    let nums = vec_zeros_f64(4)
+    nums[0] = 1.0; nums[1] = 2.0; nums[2] = 3.0; nums[3] = 4.0
+    let s = sum_prefix(nums, 4)
+
+    println("verified_ok|bal=${acct.balance}|spd=${fmt_f64(spd, 1)}|vx0=${fmt_f64(ps[0].vx, 1)}|sum=${fmt_f64(s, 1)}")
+}

@@ -1,0 +1,82 @@
+// Kolvyr v0.2.0 Showcase:
+//   - Multi-file `import ... as alias`
+//   - User generics (`struct Pair<A, B>`, `fn clamp_val<T>`)
+//   - Open-addressing `Map<K, V>`
+//   - Closures with inline captured environments
+//   - `Result<T, E>` + `?` early error propagation
+//   - Recursive RAII struct destructors + strict move-on-assign
+
+import "math_mod.kvr" as m
+
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+struct Bag {
+    items: Vec<f64>
+    name: str
+}
+
+fn clamp_val<T>(x: T, lo: T, hi: T) -> T {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+fn apply_twice(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(f(x))
+}
+
+fn safe_div(a: f64, b: f64) -> Result<f64, str> {
+    if b == 0.0 {
+        return .Err("division by zero")
+    }
+    return .Ok(a / b)
+}
+
+fn ratio_plus_one(a: f64, b: f64) -> Result<f64, str> {
+    let q = safe_div(a, b)?
+    return .Ok(q + 1.0)
+}
+
+fn main() {
+    // 1. Multi-file module call
+    let sq = m.square(6)
+
+    // 2. Generics
+    let p = Pair<i64, f64> { first: clamp_val<i64>(15, 0, 10), second: m.scale_f64(2.5, 4.0) }
+
+    // 3. Map<K, V>
+    let scores = Map.new<str, i64>()
+    scores.set("alice", 95)
+    scores.set("bob", 88)
+    let bob = scores.get_or("bob", 0)
+
+    // 4. Closure capturing local variable
+    let bonus: i64 = 5
+    let add_bonus = |x: i64| -> i64 { x + bonus }
+    let boosted = apply_twice(add_bonus, 10)
+
+    // 5. Result<T, E> and `?`
+    let ok_r = ratio_plus_one(20.0, 4.0)
+    let err_r = ratio_plus_one(20.0, 0.0)
+
+    // 6. Recursive RAII struct + explicit `.clone()`
+    let raw = vec_zeros_f64(3)
+    raw[0] = 7.5
+    let backup = raw.clone()
+    let bag = Bag { items: raw, name: str_concat("v", "0.2") }
+
+    println("=== Kolvyr v0.2.0 Showcase ===")
+    println("module math_mod.square(6) = ${sq}")
+    println("generic Pair = (${p.first}, ${fmt_f64(p.second, 1)})")
+    println("Map['bob'] = ${bob} (len=${scores.len()})")
+    println("closure apply_twice(+5, 10) = ${boosted}")
+    println("Result ok = ${fmt_f64(ok_r.unwrap_or(-1.0), 1)}, err? = ${err_r.is_err()}")
+    println("RAII Bag('${bag.name}')[0] = ${fmt_f64(bag.items[0], 1)}, clone[0] = ${fmt_f64(backup[0], 1)}")
+}

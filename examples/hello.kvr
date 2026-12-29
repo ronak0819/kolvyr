@@ -1,0 +1,53 @@
+// Kolvyr Language Tour: Structs, Enums, Pattern Matching, Methods, Vec & Interpolation
+
+enum Shape {
+    Circle(f64)
+    Square(f64)
+}
+
+struct Stats {
+    count: i64
+    total: f64
+}
+
+fn Stats.add(mut s: Stats, value: f64) {
+    s.count += 1
+    s.total += value
+}
+
+fn Stats.avg(s: Stats) -> f64 {
+    if s.count == 0 {
+        return 0.0
+    }
+    return s.total / to_f64(s.count)
+}
+
+fn area(sh: Shape) -> f64 {
+    return match sh {
+        .Circle(r) => 3.141592653589793 * r * r,
+        .Square(side) => side * side,
+    }
+}
+
+fn main() {
+    let stats = Stats { count: 0, total: 0.0 }
+    let c: Shape = .Circle(3.0)
+    let q: Shape = .Square(4.0)
+
+    stats.add(area(c))
+    stats.add(area(q))
+
+    let nums = Vec.new<i64>()
+    for i in 1..=5 {
+        nums.push(i * i)
+    }
+
+    let sum_sq: i64 = 0
+    for i in 0..nums.len() {
+        sum_sq += nums[i]
+    }
+
+    println("Hello from Kolvyr!")
+    println("Shapes: ${stats.count}, total area = ${fmt_f64(stats.total, 2)}, avg = ${fmt_f64(stats.avg(), 2)}")
+    println("Sum of first 5 squares = ${sum_sq}")
+}
