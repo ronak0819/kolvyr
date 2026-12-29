@@ -106,6 +106,7 @@ impl Parser {
                 self.peek().kind,
                 TokenKind::Pub
                     | TokenKind::Priv
+                    | TokenKind::Export
                     | TokenKind::Pure
                     | TokenKind::Fn
                     | TokenKind::Struct
@@ -138,10 +139,20 @@ impl Parser {
 
     fn parse_item(&mut self) -> Option<Item> {
         let mut is_pub = false;
-        if self.eat(&TokenKind::Pub) {
-            is_pub = true;
-        } else if self.eat(&TokenKind::Priv) {
-            is_pub = false;
+        let mut is_export = false;
+        let mut is_pure = false;
+        loop {
+            if self.eat(&TokenKind::Pub) {
+                is_pub = true;
+            } else if self.eat(&TokenKind::Priv) {
+                is_pub = false;
+            } else if self.eat(&TokenKind::Export) {
+                is_export = true;
+            } else if self.eat(&TokenKind::Pure) {
+                is_pure = true;
+            } else {
+                break;
+            }
         }
         match self.peek().kind.clone() {
             TokenKind::Import => {
@@ -177,11 +188,7 @@ impl Parser {
             TokenKind::Enum => Some(Item::Enum(self.parse_enum(is_pub)?)),
             TokenKind::Service => Some(Item::Service(self.parse_service(is_pub)?)),
             TokenKind::Layer => Some(Item::Layer(self.parse_layer(is_pub)?)),
-            TokenKind::Pure => {
-                self.advance();
-                Some(Item::Fn(self.parse_fn(is_pub, true)?))
-            }
-            TokenKind::Fn => Some(Item::Fn(self.parse_fn(is_pub, false)?)),
+            TokenKind::Fn => Some(Item::Fn(self.parse_fn(is_pub, is_pure, is_export)?)),
             TokenKind::Const => Some(Item::Const(self.parse_const(is_pub)?)),
             TokenKind::Test => Some(Item::Test(self.parse_test()?)),
             _ => {
@@ -310,14 +317,14 @@ impl Parser {
                 self.eat(&TokenKind::Priv);
             }
             let m_pure = self.eat(&TokenKind::Pure);
-            methods.push(self.parse_fn(m_pub, m_pure)?);
+            methods.push(self.parse_fn(m_pub, m_pure, false)?);
             self.skip_stmt_sep();
         }
         let end = self.expect(TokenKind::RBrace, "`}`")?.span;
         Some(LayerDef { is_pub, name, service, methods, span: start.join(end) })
     }
 
-    fn parse_fn(&mut self, is_pub: bool, mut is_pure: bool) -> Option<FnDef> {
+    fn parse_fn(&mut self, is_pub: bool, mut is_pure: bool, is_export: bool) -> Option<FnDef> {
         let start = self.expect(TokenKind::Fn, "`fn`")?.span;
         let (first, _) = self.expect_ident("function name")?;
         let (receiver, name) = if self.eat(&TokenKind::Dot) {
@@ -386,6 +393,7 @@ impl Parser {
         Some(FnDef {
             is_pub,
             is_pure,
+            is_export,
             receiver,
             name,
             type_params,

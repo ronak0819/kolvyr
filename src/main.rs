@@ -1,6 +1,8 @@
+mod agent_json;
 mod ast;
 mod codegen;
 mod cuda_gen;
+mod ffi_gen;
 mod lexer;
 mod loader;
 mod mono;
@@ -43,7 +45,7 @@ fn main() {
             Ok(())
         }
         "-V" | "--version" => {
-            println!("kolvyr 0.3.0 (Verified Contracts + SMT/Z3 + SoA + AVX2 + BLAS + CUDA/cuBLAS + RAII + Modules + Generics + Closures + Map + Result)");
+            println!("kolvyr 0.3.0 (Verified Contracts + SMT/Z3 + Capability Sandboxing + Python FFI + SoA + AVX2 + BLAS + CUDA/cuBLAS)");
             Ok(())
         }
         other => Err(format!("unknown command `{}`. Run `kolvyr --help` for usage.", other)),
@@ -57,21 +59,25 @@ fn main() {
 
 fn print_usage() {
     println!(
-        r#"Kolvyr 0.3.0 — Native-compiled language with Formal Verification, SoA tables, AVX2/OpenMP, BLAS & CUDA/cuBLAS
+        r#"Kolvyr 0.3.0 — Native-compiled language with Formal Verification, Zero-Trust Capability Sandboxing, Python FFI & SoA AVX2/OpenMP/CUDA
 
 USAGE:
     kolvyr <COMMAND> [OPTIONS]
 
 COMMANDS:
     new <dir>                          Create a new Kolvyr starter project
-    check <file.kvr>                   Type, module, generic, effect, ownership & contract check
-    verify <file.kvr> [--strict] [--json]
+    check <file.kvr> [--deny-effect S] [--require-pure] [--json]
+                                       Type, effect, capability-policy, ownership & contract check
+    verify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [--json]
                                        Prove contracts, bounds, div-by-zero & math domains
     inspect <file.kvr>                 Show SoA layouts, hot-column pruning & sweep fusion
     emit-c <file.kvr> [--verified-elide-checks]
                                        Print generated C11/SIMD/BLAS/OpenMP source
     emit-cuda <file.kvr> [-o out.cu]   Generate standalone CUDA/cuBLAS (.cu) kernels
-    build <file.kvr> [-o out] [flags]  Compile native binary (--release, --vec-report, --cuda, --verified-elide-checks)
+    build <file.kvr> [-o out] [flags]  Compile binary or shared library:
+                                       --release, --vec-report, --cuda, --verified-elide-checks,
+                                       --shared, --verified, --emit-python,
+                                       --deny-effect S, --require-pure, --json
     run <file.kvr> [--release] [--verified-elide-checks]
                                        Compile and run a Kolvyr program
     test <file.kvr>                    Compile and run all `test "..."` blocks
@@ -100,6 +106,7 @@ fn load_and_compile(
         test_mode,
         elide_verified,
         verified_fns,
+        shared_lib: false,
     };
     let c_code = codegen::emit_c_with_opts(&program, &env, &opts);
     let cuda_code = cuda_gen::emit_cuda(&program, &env);
@@ -143,50 +150,124 @@ fn main() {
 }
 
 fn cmd_check(args: &[String]) -> Result<(), String> {
-    let file = args.first().ok_or("usage: kolvyr check <file.kvr>")?;
-    let (_, env, report, _, _) = load_and_compile(file, false, false)?;
-    println!(
-        "OK: `{}` checked cleanly ({} struct(s), {} SoA table(s), {} function(s), {} sweep(s), {} fused).",
-        file,
-        env.structs.len(),
-        report.soa_structs.len(),
-        env.functions.len(),
-        report.sweeps.len(),
-        report.fused_count
-    );
-    Ok(())
+    let mut file: Option<String> = None;
+    let mut json = false;
+    let mut policy = sema::CapabilityPolicy::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--require-pure" => policy.require_pure = true,
+            "--deny-effect" => {
+                i += 1;
+                let svc = args.get(i).ok_or("missing service name after `--deny-effect`")?;
+                policy.deny_effects.insert(svc.clone());
+            }
+            x if x.starts_with('-') => return Err(format!("unknown flag `{}`", x)),
+            x => file = Some(x.to_string()),
+        }
+        i += 1;
+    }
+    let file = file.ok_or("usage: kolvyr check <file.kvr> [--deny-effect S] [--require-pure] [--json]")?;
+    let (mut program, source) = loader::load_program(Path::new(&file))?;
+    mono::monomorphize(&mut program);
+    match sema::check_with_policy(&mut program, &policy) {
+        Ok(env) => {
+            let report = soa_opt::optimize_and_plan(&mut program, &env);
+            let caps = sema::analyze_capabilities(&program, &env);
+            if json {
+                print!(
+                    "{}",
+                    agent_json::render_check_json(
+                        &file,
+                        &source,
+                        true,
+                        Some(&caps),
+                        &[],
+                        Some((
+                            env.structs.len(),
+                            report.soa_structs.len(),
+                            env.functions.len(),
+                            report.sweeps.len(),
+                            report.fused_count
+                        ))
+                    )
+                );
+            } else {
+                println!(
+                    "OK: `{}` checked cleanly ({} struct(s), {} SoA table(s), {} function(s), {} sweep(s), {} fused, pure={}).",
+                    file,
+                    env.structs.len(),
+                    report.soa_structs.len(),
+                    env.functions.len(),
+                    report.sweeps.len(),
+                    report.fused_count,
+                    caps.pure
+                );
+            }
+            Ok(())
+        }
+        Err(ds) => {
+            if json {
+                print!("{}", agent_json::render_check_json(&file, &source, false, None, &ds, None));
+                process::exit(1);
+            } else {
+                Err(span::render_diagnostics(&ds, &file, &source))
+            }
+        }
+    }
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut file: Option<String> = None;
     let mut strict = false;
     let mut json = false;
-    for a in args {
-        match a.as_str() {
+    let mut policy = sema::CapabilityPolicy::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--strict" => strict = true,
             "--json" => json = true,
+            "--require-pure" => policy.require_pure = true,
+            "--deny-effect" => {
+                i += 1;
+                let svc = args.get(i).ok_or("missing service name after `--deny-effect`")?;
+                policy.deny_effects.insert(svc.clone());
+            }
             x if x.starts_with('-') => return Err(format!("unknown flag `{}`", x)),
             x => file = Some(x.to_string()),
         }
+        i += 1;
     }
-    let file = file.ok_or("usage: kolvyr verify <file.kvr> [--strict] [--json]")?;
+    let file = file.ok_or("usage: kolvyr verify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [--json]")?;
     let (mut program, source) = loader::load_program(Path::new(&file))?;
     mono::monomorphize(&mut program);
-    let env = sema::check(&mut program)
-        .map_err(|ds| span::render_diagnostics(&ds, &file, &source))?;
+    let env = match sema::check_with_policy(&mut program, &policy) {
+        Ok(e) => e,
+        Err(ds) => {
+            if json {
+                print!("{}", agent_json::render_check_json(&file, &source, false, None, &ds, None));
+                process::exit(1);
+            } else {
+                return Err(span::render_diagnostics(&ds, &file, &source));
+            }
+        }
+    };
     let _ = soa_opt::optimize_and_plan(&mut program, &env);
+    let caps = sema::analyze_capabilities(&program, &env);
     let vr = verify::verify_program(&program, &env, strict);
 
     if json {
-        print!("{}", verify::render_json(&vr, &file, &source, strict));
+        print!("{}", agent_json::render_verify_json(&vr, &caps, &file, &source, strict, &[]));
     } else {
         println!(
             "=== Kolvyr v0.3 Formal Verification Report: {} ===",
             file
         );
         println!(
-            "Engines: symbolic prover (built-in) | Z3 SMT-LIB2: {}",
-            if vr.z3_available { "available" } else { "not installed (symbolic-only)" }
+            "Engines: symbolic prover (built-in) | Z3 SMT-LIB2: {} | pure={}",
+            if vr.z3_available { "available" } else { "not installed (symbolic-only)" },
+            caps.pure
         );
         println!();
         for fr in &vr.functions {
@@ -308,6 +389,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut vec_report = false;
     let mut cuda = false;
     let mut elide_verified = false;
+    let mut shared = false;
+    let mut require_verified = false;
+    let mut emit_python = false;
+    let mut json = false;
+    let mut policy = sema::CapabilityPolicy::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -321,46 +407,163 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--vec-report" => vec_report = true,
             "--cuda" => cuda = true,
             "--verified-elide-checks" => elide_verified = true,
+            "--shared" => shared = true,
+            "--verified" => {
+                require_verified = true;
+                elide_verified = true;
+            }
+            "--emit-python" => emit_python = true,
+            "--json" => json = true,
+            "--require-pure" => policy.require_pure = true,
+            "--deny-effect" => {
+                i += 1;
+                let svc = args.get(i).ok_or("missing service name after `--deny-effect`")?;
+                policy.deny_effects.insert(svc.clone());
+            }
             a if a.starts_with('-') => return Err(format!("unknown flag `{}`", a)),
             a => file = Some(a.to_string()),
         }
         i += 1;
     }
 
-    let file = file.ok_or("usage: kolvyr build <file.kvr> [-o out.exe] [--release] [--vec-report] [--cuda] [--verified-elide-checks]")?;
-    let (_, _, _, c_code, cuda_code) = load_and_compile(&file, false, elide_verified)?;
+    let file = file.ok_or("usage: kolvyr build <file.kvr> [-o out] [--release] [--vec-report] [--cuda] [--verified-elide-checks] [--shared] [--verified] [--emit-python] [--deny-effect S] [--require-pure] [--json]")?;
+    let (mut program, source) = loader::load_program(Path::new(&file))?;
+    mono::monomorphize(&mut program);
+    let env = match sema::check_with_policy(&mut program, &policy) {
+        Ok(e) => e,
+        Err(ds) => {
+            if json {
+                print!("{}", agent_json::render_build_json(&file, &source, false, None, None, &ds));
+                process::exit(1);
+            } else {
+                return Err(span::render_diagnostics(&ds, &file, &source));
+            }
+        }
+    };
+    let _report = soa_opt::optimize_and_plan(&mut program, &env);
+    let caps = sema::analyze_capabilities(&program, &env);
 
+    let verified_fns = if require_verified || elide_verified {
+        let vr = verify::verify_program(&program, &env, require_verified);
+        if require_verified && (vr.disproved > 0 || vr.unknown > 0) {
+            if json {
+                print!("{}", agent_json::render_build_json(&file, &source, false, None, Some(&caps), &vr.diagnostics));
+                process::exit(1);
+            } else {
+                let rendered = span::render_diagnostics(&vr.diagnostics, &file, &source);
+                return Err(format!(
+                    "proof-gated build refused (`--verified`): {} disproved, {} unknown obligation(s).\n{}",
+                    vr.disproved, vr.unknown, rendered
+                ));
+            }
+        }
+        verify::verified_fn_set(&vr)
+    } else {
+        std::collections::BTreeSet::new()
+    };
+
+    let stem = Path::new(&file).file_stem().and_then(|s| s.to_str()).unwrap_or("out");
     let out_exe = out_path.unwrap_or_else(|| {
-        let stem = Path::new(&file).file_stem().and_then(|s| s.to_str()).unwrap_or("out");
-        if cfg!(windows) { PathBuf::from(format!("{}.exe", stem)) } else { PathBuf::from(stem) }
+        if shared {
+            if cfg!(windows) {
+                PathBuf::from(format!("{}.dll", stem))
+            } else {
+                PathBuf::from(format!("lib{}.so", stem))
+            }
+        } else if cfg!(windows) {
+            PathBuf::from(format!("{}.exe", stem))
+        } else {
+            PathBuf::from(stem)
+        }
     });
 
     if cuda {
+        let cuda_code = cuda_gen::emit_cuda(&program, &env);
         let cu_path = out_exe.with_extension("cu");
         fs::write(&cu_path, &cuda_code).map_err(|e| format!("failed to write `{}`: {}", cu_path.display(), e))?;
         toolchain::compile_cuda(&cu_path, &out_exe)?;
-        println!("Built CUDA/cuBLAS binary `{}`", out_exe.display());
+        if json {
+            let art = agent_json::BuildArtifacts {
+                output: out_exe.display().to_string(),
+                shared: false,
+                header: None,
+                python_wrapper: None,
+                verified: require_verified,
+                elided_fns: verified_fns.len(),
+            };
+            print!("{}", agent_json::render_build_json(&file, &source, true, Some(&art), Some(&caps), &[]));
+        } else {
+            println!("Built CUDA/cuBLAS binary `{}`", out_exe.display());
+        }
         return Ok(());
     }
 
-    let tmp_c = std::env::temp_dir().join(format!(
-        "kolvyr_build_{}.c",
-        Path::new(&file).file_stem().and_then(|s| s.to_str()).unwrap_or("prog")
-    ));
+    let opts_cg = codegen::CodegenOptions {
+        test_mode: false,
+        elide_verified,
+        verified_fns: verified_fns.clone(),
+        shared_lib: shared,
+    };
+    let c_code = codegen::emit_c_with_opts(&program, &env, &opts_cg);
+
+    let tmp_c = std::env::temp_dir().join(format!("kolvyr_build_{}.c", stem));
     fs::write(&tmp_c, &c_code).map_err(|e| format!("failed to write temp C file: {}", e))?;
 
     let opts = toolchain::CompileOptions { release, vec_report };
-    let diags = toolchain::compile_c(&tmp_c, &out_exe, &opts)?;
+    let diags = if shared {
+        toolchain::compile_shared(&tmp_c, &out_exe, &opts)?
+    } else {
+        toolchain::compile_c(&tmp_c, &out_exe, &opts)?
+    };
     let _ = fs::remove_file(&tmp_c);
 
-    println!(
-        "Built `{}` ({})",
-        out_exe.display(),
-        if release { "release / O3 + native AVX2 + BLAS + OpenMP" } else { "dev / O2 + native + BLAS + OpenMP" }
-    );
-    if vec_report && !diags.trim().is_empty() {
-        println!("\n--- GCC Auto-Vectorization Report ---");
-        print!("{}", diags);
+    let out_dir = out_exe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let out_stem = out_exe.file_stem().and_then(|s| s.to_str()).unwrap_or(stem);
+    let lib_filename = out_exe.file_name().and_then(|s| s.to_str()).unwrap_or("lib.dll");
+
+    let mut header_path: Option<String> = None;
+    let mut py_path: Option<String> = None;
+    if shared {
+        let hp = out_dir.join(format!("{}.h", out_stem));
+        let h_code = ffi_gen::emit_c_header(&program, &env, out_stem, require_verified, &caps);
+        fs::write(&hp, &h_code).map_err(|e| format!("failed to write `{}`: {}", hp.display(), e))?;
+        header_path = Some(hp.display().to_string());
+    }
+    if emit_python {
+        let pp = out_dir.join(format!("{}_kolvyr.py", out_stem));
+        let py_code = ffi_gen::emit_python_wrapper(&program, &env, lib_filename, require_verified, &caps);
+        fs::write(&pp, &py_code).map_err(|e| format!("failed to write `{}`: {}", pp.display(), e))?;
+        py_path = Some(pp.display().to_string());
+    }
+
+    if json {
+        let art = agent_json::BuildArtifacts {
+            output: out_exe.display().to_string(),
+            shared,
+            header: header_path,
+            python_wrapper: py_path,
+            verified: require_verified,
+            elided_fns: verified_fns.len(),
+        };
+        print!("{}", agent_json::render_build_json(&file, &source, true, Some(&art), Some(&caps), &[]));
+    } else {
+        println!(
+            "Built `{}` ({}{}{})",
+            out_exe.display(),
+            if shared { "shared library / " } else { "" },
+            if release { "release / O3 + native AVX2 + BLAS + OpenMP" } else { "dev / O2 + native + BLAS + OpenMP" },
+            if require_verified { " / VERIFIED proof-gated" } else { "" }
+        );
+        if let Some(h) = &header_path {
+            println!("  Header: {}", h);
+        }
+        if let Some(p) = &py_path {
+            println!("  Python: {}", p);
+        }
+        if vec_report && !diags.trim().is_empty() {
+            println!("\n--- GCC Auto-Vectorization Report ---");
+            print!("{}", diags);
+        }
     }
     Ok(())
 }

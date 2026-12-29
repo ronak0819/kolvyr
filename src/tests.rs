@@ -1,4 +1,4 @@
-use crate::{codegen, cuda_gen, loader, mono, parser, sema, smt, soa_opt, toolchain, verify};
+use crate::{agent_json, codegen, cuda_gen, ffi_gen, loader, mono, parser, sema, smt, soa_opt, toolchain, verify};
 use std::fs;
 use std::process::Command;
 
@@ -952,12 +952,12 @@ fn main() {
     let c_checked = codegen::emit_c_with_opts(
         &prog,
         &env,
-        &codegen::CodegenOptions { test_mode: false, elide_verified: false, verified_fns: vset.clone() },
+        &codegen::CodegenOptions { test_mode: false, elide_verified: false, verified_fns: vset.clone(), shared_lib: false },
     );
     let c_elided = codegen::emit_c_with_opts(
         &prog,
         &env,
-        &codegen::CodegenOptions { test_mode: false, elide_verified: true, verified_fns: vset },
+        &codegen::CodegenOptions { test_mode: false, elide_verified: true, verified_fns: vset, shared_lib: false },
     );
     assert!(c_elided.contains("[VERIFIED] runtime contracts & bounds checks elided"));
     assert!(
@@ -1170,4 +1170,258 @@ pure fn bad_quad(x: i64, y: i64) -> i64
     assert_eq!(rep_bad.disproved, 1, "diags: {:?}", rep_bad.diagnostics);
     let note = rep_bad.diagnostics[0].note.as_deref().unwrap_or("");
     assert!(note.contains("counterexample:"), "expected counterexample note, got: {}", note);
+}
+
+// ---------------------------------------------------------------------------
+// Kolvyr v0.3 Phase 2 — Capability Sandboxing, Agent JSON & Python FFI Tests
+// ---------------------------------------------------------------------------
+
+fn check_with_pol(src: &str, deny: &[&str], require_pure: bool) -> Result<sema::TypeEnv, String> {
+    let mut prog = parser::parse(src).map_err(|ds| ds.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))?;
+    mono::monomorphize(&mut prog);
+    let mut policy = sema::CapabilityPolicy::default();
+    policy.require_pure = require_pure;
+    for d in deny {
+        policy.deny_effects.insert((*d).to_string());
+    }
+    sema::check_with_policy(&mut prog, &policy)
+        .map_err(|ds| ds.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))
+}
+
+#[test]
+fn policy_deny_effect_direct_and_transitive_e0406() {
+    let src = r#"
+service Net {
+    fn fetch(url: str) -> str
+}
+fn inner_fetch(u: str) -> str needs { Net } {
+    return Net.fetch(u)
+}
+fn outer(u: str) -> str needs { Net } {
+    return inner_fetch(u)
+}
+"#;
+    let err = check_with_pol(src, &["Net"], false).unwrap_err();
+    assert!(err.contains("E0406"), "expected E0406 for denied Net effect, got: {}", err);
+    assert!(err.contains("inner_fetch") && err.contains("outer"), "expected both direct and transitive violation: {}", err);
+}
+
+#[test]
+fn policy_deny_effect_filesystem_builtin_e0406() {
+    let src = r#"
+fn leak() -> str {
+    return read_file("secret.txt")
+}
+"#;
+    let err = check_with_pol(src, &["FileSystem"], false).unwrap_err();
+    assert!(err.contains("E0406"), "expected E0406 for read_file under --deny-effect FileSystem, got: {}", err);
+}
+
+#[test]
+fn policy_require_pure_rejects_impure_e0406_and_allows_pure() {
+    let impure = r#"
+fn helper() {
+    println("hi")
+}
+fn entry() {
+    helper()
+}
+"#;
+    let err = check_with_pol(impure, &[], true).unwrap_err();
+    assert!(err.contains("E0406"), "expected E0406 for --require-pure, got: {}", err);
+
+    let pure_src = r#"
+pure fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+"#;
+    assert!(check_with_pol(pure_src, &["Net", "FileSystem"], true).is_ok());
+}
+
+#[test]
+fn agent_json_capabilities_and_repair_hint() {
+    let src = r#"
+pure fn bad_div(a: i64, denom: i64) -> i64 {
+    return a / denom
+}
+"#;
+    let mut prog = parser::parse(src).unwrap();
+    let env = sema::check(&mut prog).unwrap();
+    let _ = soa_opt::optimize_and_plan(&mut prog, &env);
+    let caps = sema::analyze_capabilities(&prog, &env);
+    let vr = verify::verify_program(&prog, &env, true);
+    let j = agent_json::render_verify_json(&vr, &caps, "test.kvr", src, true, &[]);
+    assert!(j.contains("\"ok\": false"), "json: {}", j);
+    assert!(j.contains("\"capabilities\""), "json: {}", j);
+    assert!(j.contains("\"pure\": true"), "json: {}", j);
+    assert!(j.contains("\"repair_hint\":"), "json: {}", j);
+    assert!(j.contains("requires { denom != 0 }"), "expected tailored div-by-zero repair_hint: {}", j);
+    assert!(j.contains("\"denom\": \"0\""), "expected counterexample denom=0: {}", j);
+}
+
+#[test]
+fn export_fn_validates_ffi_safety_e0901() {
+    let bad_str = r#"
+export fn bad(s: str) -> i64 {
+    return 0
+}
+"#;
+    let err = compile_and_check(bad_str).unwrap_err();
+    assert!(err.contains("E0901"), "expected E0901 for str param on export fn, got: {}", err);
+
+    let bad_needs = r#"
+service Net { fn ping() -> i64 }
+export fn bad() -> i64 needs { Net } {
+    return Net.ping()
+}
+"#;
+    let err2 = compile_and_check(bad_needs).unwrap_err();
+    assert!(err2.contains("E0901"), "expected E0901 for needs on export fn, got: {}", err2);
+}
+
+#[test]
+fn ffi_header_and_python_wrapper_emission() {
+    let src = r#"
+soa struct Body {
+    x: f64
+    vx: f64
+    mass: f64
+}
+export pure fn step_all(mut tbl: Table<Body>, dt: f64)
+    requires { dt > 0.0 }
+    requires { forall b in tbl: b.mass > 0.0 }
+{
+    sweep parallel b in tbl {
+        b.x += b.vx * dt
+    }
+}
+"#;
+    let mut prog = parser::parse(src).unwrap();
+    let env = sema::check(&mut prog).unwrap();
+    let _ = soa_opt::optimize_and_plan(&mut prog, &env);
+    let caps = sema::analyze_capabilities(&prog, &env);
+    let h = ffi_gen::emit_c_header(&prog, &env, "demo", true, &caps);
+    let py = ffi_gen::emit_python_wrapper(&prog, &env, "demo.dll", true, &caps);
+    assert!(h.contains("void kolvyr_step_all("));
+    assert!(h.contains("VERIFIED"));
+    assert!(py.contains("def step_all(tbl_x: Any, tbl_vx: Any, tbl_mass: Any, dt: float) -> None:"));
+    assert!(py.contains("ctypes.CDLL"));
+    assert!(py.contains("VERIFIED"));
+}
+
+#[test]
+fn end_to_end_python_ffi_shared_dll() {
+    let src = r#"
+soa struct Body {
+    x: f64
+    vx: f64
+    fx: f64
+    mass: f64
+}
+export pure fn scale_add(mut xs: Vec<f64>, a: f64, b: f64) {
+    let n = xs.len()
+    for i in 0..n
+        invariant { i >= 0 }
+        invariant { i <= n }
+    {
+        xs[i] = xs[i] * a + b
+    }
+}
+export pure fn integrate(mut tbl: Table<Body>, dt: f64)
+    requires { dt > 0.0 }
+    requires { forall b in tbl: b.mass > 0.0 }
+{
+    sweep parallel b in tbl {
+        b.vx += (b.fx / b.mass) * dt
+        b.x += b.vx * dt
+    }
+}
+export pure fn safe_div_f64(a: f64, b: f64) -> f64
+    requires { b != 0.0 }
+{
+    return a / b
+}
+"#;
+    let mut prog = parser::parse(src).unwrap();
+    let env = sema::check(&mut prog).unwrap();
+    let _ = soa_opt::optimize_and_plan(&mut prog, &env);
+    let caps = sema::analyze_capabilities(&prog, &env);
+    let vr = verify::verify_program(&prog, &env, true);
+    assert_eq!(vr.disproved, 0, "diags: {:?}", vr.diagnostics);
+    assert_eq!(vr.unknown, 0, "diags: {:?}", vr.diagnostics);
+
+    let dir = std::env::temp_dir().join(format!("kolvyr_pyffi_ut_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let c_path = dir.join("kernel.c");
+    let lib_name = if cfg!(windows) { "kernel.dll" } else { "libkernel.so" };
+    let lib_path = dir.join(lib_name);
+    let py_path = dir.join("kernel_kolvyr.py");
+
+    let c_code = codegen::emit_c_with_opts(
+        &prog,
+        &env,
+        &codegen::CodegenOptions {
+            test_mode: false,
+            elide_verified: true,
+            verified_fns: verify::verified_fn_set(&vr),
+            shared_lib: true,
+        },
+    );
+    fs::write(&c_path, &c_code).unwrap();
+    toolchain::compile_shared(&c_path, &lib_path, &toolchain::CompileOptions { release: true, vec_report: false }).unwrap();
+    let py_code = ffi_gen::emit_python_wrapper(&prog, &env, lib_name, true, &caps);
+    fs::write(&py_path, &py_code).unwrap();
+
+    let driver = dir.join("run_check.py");
+    fs::write(
+        &driver,
+        r#"import array, math, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kernel_kolvyr as kv
+xs = array.array("d", [1.0, 2.0, 3.0])
+kv.scale_add(xs, 3.0, 1.0)
+assert [round(v, 6) for v in xs] == [4.0, 7.0, 10.0]
+x = array.array("d", [0.0, 1.0])
+vx = array.array("d", [1.0, 2.0])
+fx = array.array("d", [4.0, 6.0])
+m = array.array("d", [2.0, 3.0])
+kv.integrate(x, vx, fx, m, 0.5)
+assert math.isclose(vx[0], 2.0) and math.isclose(x[0], 1.0)
+assert math.isclose(vx[1], 3.0) and math.isclose(x[1], 2.5)
+assert math.isclose(kv.safe_div_f64(21.0, 3.0), 7.0)
+print("pyffi_ok")
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new("python").arg(&driver).output().expect("python should run");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "python FFI failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "pyffi_ok");
+}
+
+#[test]
+fn proof_gated_shared_build_refuses_unverified() {
+    let dir = std::env::temp_dir().join(format!("kolvyr_gate_ut_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let kvr = dir.join("buggy.kvr");
+    fs::write(
+        &kvr,
+        "export pure fn bad(a: f64, b: f64) -> f64 {\n    return a / b\n}\n",
+    )
+    .unwrap();
+    // Use already-parsed API check matching cmd_build --verified gate
+    let (mut prog, _) = loader::load_program(&kvr).unwrap();
+    let env = sema::check(&mut prog).unwrap();
+    let vr = verify::verify_program(&prog, &env, true);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(vr.disproved > 0, "expected buggy export fn to fail proof gate");
 }

@@ -1,0 +1,42 @@
+// Kolvyr v0.3 Phase 2 — Verified, Pure, Exported AVX2+OpenMP Kernels for Python
+// Verify:  kolvyr verify examples/python_ffi_kernel.kvr --strict --require-pure --deny-effect Net --deny-effect FileSystem --json
+// Build:   kolvyr build examples/python_ffi_kernel.kvr --shared --release --verified --emit-python -o examples/python_ffi_kernel.dll
+
+soa struct Body {
+    x: f64
+    vx: f64
+    fx: f64
+    mass: f64
+}
+
+export pure fn scale_add(mut xs: Vec<f64>, a: f64, b: f64) {
+    let n = xs.len()
+    for i in 0..n
+        invariant { i >= 0 }
+        invariant { i <= n }
+    {
+        xs[i] = xs[i] * a + b
+    }
+}
+
+export pure fn integrate_bodies(mut tbl: Table<Body>, dt: f64)
+    requires { dt > 0.0 }
+    requires { forall b in tbl: b.mass > 0.0 }
+{
+    sweep parallel b in tbl {
+        b.vx += (b.fx / b.mass) * dt
+        b.x += b.vx * dt
+    }
+}
+
+export pure fn kinetic_energy(tbl: Table<Body>) -> f64
+    requires { forall b in tbl: b.mass > 0.0 }
+{
+    return sweep parallel b in tbl reduce sum { 0.5 * b.mass * b.vx * b.vx }
+}
+
+export pure fn safe_div_f64(a: f64, b: f64) -> f64
+    requires { b != 0.0 }
+{
+    return a / b
+}

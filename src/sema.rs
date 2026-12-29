@@ -75,7 +75,33 @@ struct LocalVar {
     moved_at: Option<Span>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CapabilityPolicy {
+    pub deny_effects: BTreeSet<String>,
+    pub require_pure: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnCapabilities {
+    pub name: String,
+    pub pure: bool,
+    pub needs: Vec<String>,
+    pub impure_builtins: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapabilityReport {
+    pub pure: bool,
+    pub needs: Vec<String>,
+    pub impure_builtins: Vec<String>,
+    pub functions: Vec<FnCapabilities>,
+}
+
 pub fn check(program: &mut Program) -> Result<TypeEnv, Vec<Diagnostic>> {
+    check_with_policy(program, &CapabilityPolicy::default())
+}
+
+pub fn check_with_policy(program: &mut Program, policy: &CapabilityPolicy) -> Result<TypeEnv, Vec<Diagnostic>> {
     let mut checker = Checker {
         env: TypeEnv {
             structs: BTreeMap::new(),
@@ -101,10 +127,298 @@ pub fn check(program: &mut Program) -> Result<TypeEnv, Vec<Diagnostic>> {
     checker.validate_layers(program);
     checker.check_bodies(program);
 
+    // Enforce capability policy (`--deny-effect`, `--require-pure`) -> E0406
+    if policy.require_pure || !policy.deny_effects.is_empty() {
+        let caps = analyze_capabilities(program, &checker.env);
+        let fn_spans: HashMap<String, Span> = program
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Fn(f) => Some((f.full_name(), f.span)),
+                _ => None,
+            })
+            .collect();
+        for fc in &caps.functions {
+            let span = fn_spans.get(&fc.name).copied().unwrap_or_default();
+            if policy.require_pure && !fc.pure {
+                let mut reasons = Vec::new();
+                if !fc.needs.is_empty() {
+                    reasons.push(format!("needs [{}]", fc.needs.join(", ")));
+                }
+                if !fc.impure_builtins.is_empty() {
+                    reasons.push(format!("calls [{}]", fc.impure_builtins.join(", ")));
+                }
+                checker.errors.push(Diagnostic::error(
+                    "E0406",
+                    format!(
+                        "capability policy violation (--require-pure): function `{}` is not pure ({})",
+                        fc.name,
+                        reasons.join(", ")
+                    ),
+                    span,
+                ));
+            }
+            for denied in &policy.deny_effects {
+                if fc.needs.iter().any(|s| s.eq_ignore_ascii_case(denied)) {
+                    checker.errors.push(Diagnostic::error(
+                        "E0406",
+                        format!(
+                            "capability policy violation (--deny-effect {}): function `{}` requires forbidden service `{}`",
+                            denied, fc.name, denied
+                        ),
+                        span,
+                    ));
+                }
+                let d_low = denied.to_lowercase();
+                if matches!(d_low.as_str(), "filesystem" | "fs" | "io") {
+                    for b in &fc.impure_builtins {
+                        if matches!(b.as_str(), "read_file" | "write_file" | "read_f64_file" | "write_f64_file") {
+                            checker.errors.push(Diagnostic::error(
+                                "E0406",
+                                format!(
+                                    "capability policy violation (--deny-effect {}): function `{}` calls forbidden I/O builtin `{}`",
+                                    denied, fc.name, b
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                if matches!(d_low.as_str(), "stdio" | "io") {
+                    for b in &fc.impure_builtins {
+                        if matches!(b.as_str(), "print" | "println" | "read_line") {
+                            checker.errors.push(Diagnostic::error(
+                                "E0406",
+                                format!(
+                                    "capability policy violation (--deny-effect {}): function `{}` calls forbidden stdio builtin `{}`",
+                                    denied, fc.name, b
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if checker.errors.is_empty() {
         Ok(checker.env)
     } else {
         Err(checker.errors)
+    }
+}
+
+pub fn analyze_capabilities(program: &Program, env: &TypeEnv) -> CapabilityReport {
+    let mut fn_list: Vec<(String, &FnDef)> = Vec::new();
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            fn_list.push((f.full_name(), f));
+        }
+    }
+
+    let mut fn_needs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut fn_builtins: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut fn_callees: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (name, f) in &fn_list {
+        let mut ns: BTreeSet<String> = f.needs.iter().cloned().collect();
+        let mut bs: BTreeSet<String> = BTreeSet::new();
+        let mut cs: BTreeSet<String> = BTreeSet::new();
+        collect_caps_block(&f.body, env, &mut ns, &mut bs, &mut cs);
+        fn_needs.insert(name.clone(), ns);
+        fn_builtins.insert(name.clone(), bs);
+        fn_callees.insert(name.clone(), cs);
+    }
+
+    // Transitive fixed-point propagation
+    loop {
+        let mut changed = false;
+        let names: Vec<String> = fn_list.iter().map(|(n, _)| n.clone()).collect();
+        for name in names {
+            let callees = fn_callees.get(&name).cloned().unwrap_or_default();
+            for callee in callees {
+                if let Some(cn) = fn_needs.get(&callee).cloned() {
+                    let entry = fn_needs.entry(name.clone()).or_default();
+                    let before = entry.len();
+                    entry.extend(cn);
+                    if entry.len() > before {
+                        changed = true;
+                    }
+                }
+                if let Some(cb) = fn_builtins.get(&callee).cloned() {
+                    let entry = fn_builtins.entry(name.clone()).or_default();
+                    let before = entry.len();
+                    entry.extend(cb);
+                    if entry.len() > before {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut global_needs: BTreeSet<String> = BTreeSet::new();
+    let mut global_builtins: BTreeSet<String> = BTreeSet::new();
+    let mut functions = Vec::new();
+    for (name, _) in &fn_list {
+        let ns: Vec<String> = fn_needs.get(name).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+        let bs: Vec<String> = fn_builtins.get(name).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+        let is_pure = ns.is_empty() && bs.is_empty();
+        global_needs.extend(ns.iter().cloned());
+        global_builtins.extend(bs.iter().cloned());
+        functions.push(FnCapabilities {
+            name: name.clone(),
+            pure: is_pure,
+            needs: ns,
+            impure_builtins: bs,
+        });
+    }
+
+    CapabilityReport {
+        pure: global_needs.is_empty() && global_builtins.is_empty(),
+        needs: global_needs.into_iter().collect(),
+        impure_builtins: global_builtins.into_iter().collect(),
+        functions,
+    }
+}
+
+fn collect_caps_block(
+    stmts: &[Stmt],
+    env: &TypeEnv,
+    needs: &mut BTreeSet<String>,
+    builtins: &mut BTreeSet<String>,
+    callees: &mut BTreeSet<String>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                collect_caps_expr(value, env, needs, builtins, callees);
+            }
+            Stmt::Assign { target, value, .. } => {
+                collect_caps_expr(target, env, needs, builtins, callees);
+                collect_caps_expr(value, env, needs, builtins, callees);
+            }
+            Stmt::If { cond, then_body, else_body, .. } => {
+                collect_caps_expr(cond, env, needs, builtins, callees);
+                collect_caps_block(then_body, env, needs, builtins, callees);
+                if let Some(eb) = else_body {
+                    collect_caps_block(eb, env, needs, builtins, callees);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_caps_expr(cond, env, needs, builtins, callees);
+                collect_caps_block(body, env, needs, builtins, callees);
+            }
+            Stmt::ForRange { start, end, body, .. } => {
+                collect_caps_expr(start, env, needs, builtins, callees);
+                collect_caps_expr(end, env, needs, builtins, callees);
+                collect_caps_block(body, env, needs, builtins, callees);
+            }
+            Stmt::Return { value: Some(v), .. } => collect_caps_expr(v, env, needs, builtins, callees),
+            Stmt::Provide { layers, body, .. } => {
+                for l in layers {
+                    if let Some(linfo) = env.layers.get(l) {
+                        needs.insert(linfo.service.clone());
+                    }
+                }
+                collect_caps_block(body, env, needs, builtins, callees);
+            }
+            Stmt::Sweep(sw) => {
+                collect_caps_expr(&sw.table_expr, env, needs, builtins, callees);
+                if let Some(p) = &sw.predicate {
+                    collect_caps_expr(p, env, needs, builtins, callees);
+                }
+                collect_caps_block(&sw.body, env, needs, builtins, callees);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_caps_expr(
+    expr: &Expr,
+    env: &TypeEnv,
+    needs: &mut BTreeSet<String>,
+    builtins: &mut BTreeSet<String>,
+    callees: &mut BTreeSet<String>,
+) {
+    match &expr.kind {
+        ExprKind::Call { callee, args, .. } => {
+            if let ExprKind::Ident(n) = &callee.kind {
+                if is_impure_builtin(n) {
+                    builtins.insert(n.clone());
+                } else {
+                    callees.insert(n.clone());
+                }
+            }
+            for a in args {
+                collect_caps_expr(a, env, needs, builtins, callees);
+            }
+        }
+        ExprKind::MethodCall { receiver, method, args, .. } => {
+            if let ExprKind::Ident(n) = &receiver.kind {
+                if env.services.contains_key(n) {
+                    needs.insert(n.clone());
+                } else {
+                    callees.insert(format!("{}.{}", n, method));
+                }
+            }
+            collect_caps_expr(receiver, env, needs, builtins, callees);
+            for a in args {
+                collect_caps_expr(a, env, needs, builtins, callees);
+            }
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_caps_expr(left, env, needs, builtins, callees);
+            collect_caps_expr(right, env, needs, builtins, callees);
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::MutArg(e)
+        | ExprKind::Try(e)
+        | ExprKind::Old(e) => collect_caps_expr(e, env, needs, builtins, callees),
+        ExprKind::FieldAccess { object, .. } => collect_caps_expr(object, env, needs, builtins, callees),
+        ExprKind::Index { object, index } => {
+            collect_caps_expr(object, env, needs, builtins, callees);
+            collect_caps_expr(index, env, needs, builtins, callees);
+        }
+        ExprKind::StructInit { fields, .. } => {
+            for (_, e) in fields {
+                collect_caps_expr(e, env, needs, builtins, callees);
+            }
+        }
+        ExprKind::EnumInit { payload: Some(p), .. } => collect_caps_expr(p, env, needs, builtins, callees),
+        ExprKind::Match { scrutinee, arms } => {
+            collect_caps_expr(scrutinee, env, needs, builtins, callees);
+            for a in arms {
+                collect_caps_expr(&a.body, env, needs, builtins, callees);
+            }
+        }
+        ExprKind::SweepReduce { table_expr, predicate, body, .. } => {
+            collect_caps_expr(table_expr, env, needs, builtins, callees);
+            if let Some(p) = predicate {
+                collect_caps_expr(p, env, needs, builtins, callees);
+            }
+            collect_caps_expr(body, env, needs, builtins, callees);
+        }
+        ExprKind::InterpStr(parts) => {
+            for p in parts {
+                if let InterpExprPart::Expr(e) = p {
+                    collect_caps_expr(e, env, needs, builtins, callees);
+                }
+            }
+        }
+        ExprKind::Block(stmts, tail) => {
+            collect_caps_block(stmts, env, needs, builtins, callees);
+            if let Some(t) = tail {
+                collect_caps_expr(t, env, needs, builtins, callees);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -321,6 +635,9 @@ impl Checker {
                 f.span,
             ));
         }
+        if f.is_export {
+            self.validate_export_fn(f);
+        }
         self.in_pure_fn = f.is_pure;
         self.in_ensures = false;
         for svc in &f.needs {
@@ -375,6 +692,84 @@ impl Checker {
         }
         self.in_pure_fn = false;
         self.scopes.pop();
+    }
+
+    fn validate_export_fn(&mut self, f: &FnDef) {
+        let is_ffi_scalar = |ty: &TypeExpr| {
+            matches!(
+                ty,
+                TypeExpr::I64
+                    | TypeExpr::U64
+                    | TypeExpr::I32
+                    | TypeExpr::U32
+                    | TypeExpr::F64
+                    | TypeExpr::F32
+                    | TypeExpr::Bool
+            )
+        };
+        if f.receiver.is_some() {
+            self.errors.push(Diagnostic::error(
+                "E0901",
+                format!("`export fn` `{}` cannot be a method with a receiver", f.full_name()),
+                f.span,
+            ));
+        }
+        if !f.type_params.is_empty() {
+            self.errors.push(Diagnostic::error(
+                "E0901",
+                format!("`export fn` `{}` cannot be generic", f.full_name()),
+                f.span,
+            ));
+        }
+        if !f.needs.is_empty() {
+            self.errors.push(Diagnostic::error(
+                "E0901",
+                format!("`export fn` `{}` cannot declare `needs` effects across the C ABI", f.full_name()),
+                f.span,
+            ));
+        }
+        for p in &f.params {
+            let ok = match &p.ty {
+                t if is_ffi_scalar(t) => true,
+                TypeExpr::Vec(inner) => matches!(
+                    inner.as_ref(),
+                    TypeExpr::F64 | TypeExpr::F32 | TypeExpr::I64 | TypeExpr::I32
+                ),
+                TypeExpr::Table(inner) => match inner.as_ref() {
+                    TypeExpr::Named(sname) => self
+                        .env
+                        .structs
+                        .get(sname)
+                        .map(|si| si.is_soa && si.fields.iter().all(|(_, ft)| is_ffi_scalar(ft)))
+                        .unwrap_or(false),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !ok {
+                self.errors.push(Diagnostic::error(
+                    "E0901",
+                    format!(
+                        "`export fn` `{}` parameter `{}` has non-FFI-safe type `{}`",
+                        f.full_name(),
+                        p.name,
+                        p.ty.display_name()
+                    ),
+                    p.span,
+                ));
+            }
+        }
+        if f.ret != TypeExpr::Void && !is_ffi_scalar(&f.ret) {
+            self.errors.push(Diagnostic::error(
+                "E0901",
+                format!(
+                    "`export fn` `{}` return type `{}` is not FFI-safe",
+                    f.full_name(),
+                    f.ret.display_name()
+                ),
+                f.span,
+            ));
+        }
     }
 
     fn validate_type(&mut self, ty: &TypeExpr, span: Span) {

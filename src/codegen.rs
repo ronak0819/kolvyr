@@ -7,6 +7,7 @@ pub struct CodegenOptions {
     pub test_mode: bool,
     pub elide_verified: bool,
     pub verified_fns: BTreeSet<String>,
+    pub shared_lib: bool,
 }
 
 #[allow(dead_code)]
@@ -18,6 +19,7 @@ pub fn emit_c(program: &Program, env: &TypeEnv, test_mode: bool) -> String {
             test_mode,
             elide_verified: false,
             verified_fns: BTreeSet::new(),
+            shared_lib: false,
         },
     )
 }
@@ -48,6 +50,7 @@ pub fn emit_c_with_opts(program: &Program, env: &TypeEnv, opts: &CodegenOptions)
         elide_verified: opts.elide_verified,
         verified_fns: opts.verified_fns.clone(),
         elide_current_fn: false,
+        shared_lib: opts.shared_lib,
     };
 
     cg.collect_monomorphs(program);
@@ -60,7 +63,10 @@ pub fn emit_c_with_opts(program: &Program, env: &TypeEnv, opts: &CodegenOptions)
     // Emit function defs & test/entry mains to a separate buffer so hoisted closure trampolines come BEFORE callers!
     let prefix = std::mem::take(&mut cg.out);
     cg.emit_fn_defs(program);
-    if opts.test_mode {
+    if opts.shared_lib {
+        let exports = crate::ffi_gen::emit_c_exports(program, env);
+        cg.out.push_str(&exports);
+    } else if opts.test_mode {
         cg.emit_test_main(program);
     } else {
         cg.emit_entry_main(program);
@@ -113,6 +119,7 @@ struct Codegen<'a> {
     elide_verified: bool,
     verified_fns: BTreeSet<String>,
     elide_current_fn: bool,
+    shared_lib: bool,
 }
 
 impl<'a> Codegen<'a> {
@@ -1869,14 +1876,26 @@ static inline void {mt}_free({mt}* m) {{
         for col in hot_cols {
             if let Some(fty) = info.field_map.get(col) {
                 let ct = self.c_type(fty);
-                self.line(&format!(
-                    "{ct}* __restrict {p}_{col} = ({ct}*)__builtin_assume_aligned(({tbl}){op}{col}, 64);",
-                    ct = ct,
-                    p = prefix,
-                    col = col,
-                    tbl = tbl_expr_c,
-                    op = op
-                ));
+                if self.shared_lib {
+                    // External FFI buffers (Python/ctypes/NumPy) may be <64B aligned; GCC still emits AVX2 vmovupd
+                    self.line(&format!(
+                        "{ct}* __restrict {p}_{col} = ({tbl}){op}{col};",
+                        ct = ct,
+                        p = prefix,
+                        col = col,
+                        tbl = tbl_expr_c,
+                        op = op
+                    ));
+                } else {
+                    self.line(&format!(
+                        "{ct}* __restrict {p}_{col} = ({ct}*)__builtin_assume_aligned(({tbl}){op}{col}, 64);",
+                        ct = ct,
+                        p = prefix,
+                        col = col,
+                        tbl = tbl_expr_c,
+                        op = op
+                    ));
+                }
             }
         }
     }

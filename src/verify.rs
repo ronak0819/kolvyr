@@ -98,6 +98,7 @@ pub fn verify_program(program: &Program, env: &TypeEnv, strict: bool) -> VerifyR
     report
 }
 
+#[allow(dead_code)]
 pub fn render_json(report: &VerifyReport, file: &str, source: &str, strict: bool) -> String {
     let idx = LineIndex::new(source);
     let mut out = String::new();

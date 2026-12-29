@@ -99,6 +99,64 @@ pub fn compile_c(
     Ok(stderr)
 }
 
+pub fn compile_shared(
+    c_path: &Path,
+    out_lib: &Path,
+    opts: &CompileOptions,
+) -> Result<String, String> {
+    let gcc = find_gcc()?;
+    let mut cmd = Command::new(&gcc);
+    cmd.args(["-std=c11", "-shared"]);
+    if !cfg!(windows) {
+        cmd.arg("-fPIC");
+    }
+    if opts.release {
+        cmd.args([
+            "-O3",
+            "-march=native",
+            "-ftree-vectorize",
+            "-fno-trapping-math",
+            "-ffp-contract=fast",
+        ]);
+    } else {
+        cmd.args(["-O2", "-march=native"]);
+    }
+    cmd.arg("-fopenmp");
+    if opts.vec_report {
+        cmd.arg("-fopt-info-vec-optimized");
+    }
+    let use_oblas = has_openblas();
+    if use_oblas {
+        cmd.arg("-DKOLVYR_USE_OPENBLAS");
+    }
+    cmd.arg(c_path).arg("-o").arg(out_lib);
+    if use_oblas {
+        cmd.arg("-lopenblas");
+    }
+    // Static link libgcc, libgomp, and winpthread so Python ctypes.CDLL loads standalone with zero DLL PATH setup
+    if cfg!(windows) {
+        cmd.args(["-static-libgcc", "-Wl,-Bstatic", "-lgomp", "-lwinpthread", "-Wl,-Bdynamic"]);
+    }
+    cmd.arg("-lm");
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to execute {}: {}", gcc.display(), e))?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+
+    if !output.status.success() {
+        return Err(format!(
+            "shared library compilation failed (exit {:?}):\n{}{}",
+            output.status.code(),
+            stdout,
+            stderr
+        ));
+    }
+    Ok(stderr)
+}
+
 pub fn compile_cuda(cu_path: &Path, out_exe: &Path) -> Result<String, String> {
     let nvcc = find_nvcc().ok_or_else(|| {
         format!(

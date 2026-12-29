@@ -23,6 +23,14 @@
 - **Verification diagnostics:** `E0801` (postcondition disproved), `E0802` (call-site precondition not guaranteed), `E0803` (division/modulo by zero, bounds, `sqrt`/`log` domain, or critical integer overflow), `E0804` (loop invariant failure).
 - **Verified check elision (`--verified-elide-checks`):** strips runtime contract and bounds checks for functions statically proved by `kolvyr verify`.
 
+## What's New in v0.3.0 (Phase 2 — Zero-Trust Agent Sandboxing & Python FFI)
+
+- **Capability policy sandboxing (`E0406`):** `--deny-effect <Service>` (repeatable, e.g. `--deny-effect Net --deny-effect FileSystem`) and `--require-pure` on `check`, `verify`, and `build` reject direct and transitive forbidden capabilities at compile time.
+- **Unified agent repair JSON (`src/agent_json.rs`):** `--json` on `check`, `verify`, and `build` outputs `"ok"`, `"capabilities": { "pure", "needs", ... }`, `"counterexample"`, and tailored `"repair_hint"` strings for closed-loop AI self-repair.
+- **Drop-in shared library & Python FFI (`src/ffi_gen.rs`):** `export fn` (validated FFI-safe ABI, `E0901`) with `kolvyr build <file.kvr> --shared --release --verified --emit-python`:
+  - Proof-gated compilation (refuses to compile unless `kolvyr verify --strict` passes 100%).
+  - Emits standalone `.dll` / `.so` (zero DLL PATH setup on Windows via static `libgcc`/`libgomp`/`libwinpthread`), `<name>.h` C ABI header, and zero-dependency `<name>_kolvyr.py` (`ctypes`) wrapper.
+
 ## v0.2.0 Highlights
 
 1. **Recursive RAII destructors & strict move-on-assign:** structs containing `Vec`, `Table`, `Map`, `str`, `Result`, or nested owned structs automatically emit recursive `S_<Name>_free()` destructors (`E0301` on reuse after move; `.clone()` for explicit copies).
@@ -60,7 +68,12 @@ Hardware: Windows 11 laptop, Intel Core Ultra 5 125H, GCC 16.1.0 (`-O3 -march=na
 ### 4. Formal Verification ([`examples/verified_physics.kvr`](examples/verified_physics.kvr))
 - **`kolvyr verify --strict`:** **18/18 obligations proved** (`withdraw`, `kinetic_term`, `speed_from_vel`, `integrate_particles`, `sum_prefix`, `main`) in **~2.3–4.4 ms**
 - **Nonlinear SMT fallback (`x*x - 2*x*y + y*y >= 0.0`):** proved via live **Z3 5.5.0** (`109 ms`)
-- **Test suite:** `cargo test` → **35 passed, 0 failed**
+- **Test suite:** `cargo test` → **43 passed, 0 failed**
+
+### 5. Verified Python 3.13 FFI Drop-In ([`examples/python_ffi_kernel.kvr`](examples/python_ffi_kernel.kvr) + [`examples/bench_python_ffi.py`](examples/bench_python_ffi.py))
+`1,000,000` bodies × `10` steps (`10,000,000` updates), Python `3.13.17`:
+- **Pure Python:** `2244.66 ms`
+- **Kolvyr AVX2+OpenMP verified `.dll` (checks elided):** **`18.79 ms`** (**`119.5× faster`**, checksum `1742400.00` matches Python)
 
 ---
 
@@ -69,12 +82,12 @@ Hardware: Windows 11 laptop, Intel Core Ultra 5 125H, GCC 16.1.0 (`-O3 -march=na
 | Command | Description |
 |---|---|
 | `kolvyr new <dir>` | Scaffold a starter `main.kvr` project |
-| `kolvyr check <file.kvr>` | Type, module, generic, effect (`E0401`/`E0405`), ownership (`E0301`), and contract check |
-| `kolvyr verify <file.kvr> [--strict] [--json]` | Prove contracts, bounds, div-by-zero, math domains & loop invariants (`E0801`–`E0804`) |
+| `kolvyr check <file.kvr> [--deny-effect S] [--require-pure] [--json]` | Type, module, generic, effect (`E0401`/`E0405`), capability (`E0406`), ownership (`E0301`), and FFI (`E0901`) check |
+| `kolvyr verify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [--json]` | Prove contracts, bounds, div-by-zero, math domains & loop invariants (`E0801`–`E0804`) with `repair_hint` JSON |
 | `kolvyr inspect <file.kvr>` | Report SoA layouts, hot/cold columns, bandwidth savings, SIMD & fusion |
 | `kolvyr emit-c <file.kvr> [--verified-elide-checks]` | Print generated C11 / AVX2 / BLAS / OpenMP source |
 | `kolvyr emit-cuda <file.kvr> [-o out.cu]` | Generate standalone CUDA/cuBLAS `.cu` kernels |
-| `kolvyr build <file.kvr> [-o out] [flags]` | Compile to native binary (`--release`, `--vec-report`, `--cuda`, `--verified-elide-checks`) |
+| `kolvyr build <file.kvr> [-o out] [flags]` | Build native binary or shared lib (`--release`, `--vec-report`, `--cuda`, `--verified-elide-checks`, `--shared`, `--verified`, `--emit-python`, `--deny-effect S`, `--require-pure`, `--json`) |
 | `kolvyr run <file.kvr> [--release] [--verified-elide-checks]` | Compile and execute a Kolvyr program |
 | `kolvyr test <file.kvr>` | Compile and run all `test "..."` blocks |
 | `kolvyr bench <file.kvr> [--verified-elide-checks]` | Compile with `--release` and execute benchmark |

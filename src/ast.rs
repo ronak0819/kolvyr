@@ -86,6 +86,7 @@ pub struct LayerDef {
 pub struct FnDef {
     pub is_pub: bool,
     pub is_pure: bool,
+    pub is_export: bool,
     /// Optional receiver type for `fn Type.method(...)` syntax.
     pub receiver: Option<String>,
     pub name: String,
