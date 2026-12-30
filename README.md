@@ -158,3 +158,10 @@ cargo test
 ```
 
 *(Note: `nvcc` is not required to generate `.cu` files; compile generated CUDA kernels on any NVIDIA GPU host with `nvcc -O3 -lcublas out.cu -o out`.)*
+
+## AI Coding Agent Support
+
+Kolvyr ships ready-to-use instructions for **Claude Code**, **Codex**, **Cursor**, **Antigravity**, and other `AGENTS.md` / `SKILL.md`-compatible coding agents:
+
+- [`AGENTS.md`](AGENTS.md) — repository guide, compiler source map, invariants, and closed-loop verification workflow.
+- [`skills/kolvyr/SKILL.md`](skills/kolvyr/SKILL.md) — portable `SKILL.md` teaching agents Kolvyr v0.3 syntax, contracts, capability sandboxing (`--deny-effect`), Python FFI (`--shared --verified --emit-python`), and `kolvyr certify`.
