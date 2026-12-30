@@ -13,6 +13,17 @@
 | 1-Line Verified Python FFI Drop-In | **Yes (`--emit-python`)** | No | Manual (PyO3) | Partial | Native |
 | Cross-Platform / Zero Crate Deps | **Yes (0 deps, MIT)** | Unmaintained / Linux-only | Large toolchain | Proprietary | Runtime VM |
 
+### See It Work in 10 Seconds (`python benchmarks/yc_demo/run_all_demos.py`)
+
+```text
+[BLOCKED] E0406: capability policy violation (--deny-effect Net): `withdraw_and_leak` requires forbidden service `Net`
+[CAUGHT]  E0801: ensures `account.balance == old(account.balance) - amount` violated | counterexample: account.balance=0, amount=0
+[PASSED]  Certified demo1_agent_guardrails.kvr -> demo1.proof.json (11/11 proved, pure=true, 1.57 ms)
+
+DEMO 2 (NaN-proof Selective-SSM + Z3 Softmax in [0,1]):  626.44 ms Python -> 11.01 ms Kolvyr .dll  (56.9x faster)
+DEMO 3 (2M-particle verified SoA, 75% cols pruned):      73.71 ms Kolvyr .dll (678.3M updates/s, 123.8x faster) + pruned CUDA .cu
+```
+
 **Kolvyr** is a standalone, native-compiled systems & data-oriented programming language built from scratch in Rust (zero external crate dependencies) and engineered around two compiler-level hooks:
 
 > **1. First-Class Structure-of-Arrays (`soa struct`) Tables** + column-liveness-pruned, auto-fused, branchless AVX2 SIMD, OpenMP, BLAS & CUDA/cuBLAS pipelines.
