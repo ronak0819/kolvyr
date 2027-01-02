@@ -1,4 +1,4 @@
-# Kolvyr v0.4.0 (`.kvr`)
+# Kolvyr v0.5.0 (`.kvr`)
 
 [![CI](https://github.com/ronak0819/kolvyr/actions/workflows/ci.yml/badge.svg)](https://github.com/ronak0819/kolvyr/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -32,6 +32,13 @@ DEMO 3 (2M-particle verified SoA, 75% cols pruned):      73.71 ms Kolvyr .dll (6
 > **2. Compile-Time Formal Verification (`kolvyr verify`)** with a built-in zero-dependency symbolic prover + Z3 SMT-LIB2 fallback that proves contracts, bounds, div-by-zero, and math domains — or emits exact counterexamples.
 
 ---
+
+## What's New in v0.5.0 (Upgrades 2 & 3 — Spec Synthesizer, 5-Line Proof Receipt & WebAssembly/TypeScript)
+
+- **Plain-English Spec Synthesizer (`kolvyr spec` in [`src/spec.rs`](src/spec.rs)):** Auto-generates missing `requires`, `ensures`, loop `invariant`, and `forall` clauses from unannotated code (div/mod, `sqrt`/`log`, indexing bounds, balance mutations, softmax) plus plain-English rules (`--rule "eps must be positive" --rule "result between 0 and 1" --rule "no network"`), patches `.kvr` source (`--apply` / `-o`), and re-verifies before → after.
+- **5-Line Proof Receipt & GitHub PR Badge (`kolvyr explain`):** Accepts any `.kvr` or `*.proof.json` file and emits an exact 5-line Proof Receipt (default), Shields.io Markdown PR badge (`--markdown` / `--pr-badge`), or structured JSON (`--json`).
+- **Zero-Dependency WebAssembly 1.0 + TypeScript Target (`kolvyr build --wasm --verified --emit-ts --emit-wat` in [`src/wasm_gen.rs`](src/wasm_gen.rs)):** Pure-Rust WebAssembly binary encoder (no `clang`/`emcc`/`wasm-ld`) emitting standalone `.wasm`, typed `.ts`, zero-build ESM `.mjs`, and optional `.wat` wrappers for Node.js, Browsers, Deno, Bun, and Cloudflare Workers — with proof-gated compilation, bounds-check elision, and `RangeError` scalar FFI boundary guards. Run `KOLVYR_BIN=./target/release/kolvyr node examples/wasm_edge_demo.mjs`.
+- **Upgraded `@kolvyr.shield` & MCP Server (8 tools):** Supports `rules=[...]`, `auto_spec=True`, `.receipt`, `.pr_badge`, and `kolvyr.explain(fn, markdown=...)`, plus MCP tools `kolvyr_spec`, `kolvyr_explain`, and `kolvyr_build_wasm`.
 
 ## What's New in v0.4.0 (Upgrade 1 — Zero-Syntax Vibe-Coder Interface)
 
@@ -154,14 +161,16 @@ See [`BENCHMARKS_V03.md`](BENCHMARKS_V03.md) for full methodology, checksums, an
 | `kolvyr check <file.kvr> [--deny-effect S] [--require-pure] [--json]` | Type, module, generic, effect (`E0401`/`E0405`), capability (`E0406`), ownership (`E0301`), and FFI (`E0901`) check |
 | `kolvyr verify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [--json]` | Prove contracts, bounds, div-by-zero, math domains & loop invariants (`E0801`–`E0804`) with `repair_hint` JSON |
 | `kolvyr certify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]` | Emit SHA-256 verifiable `kolvyr.proof.cert.v1` proof certificate |
+| `kolvyr spec <file.kvr> [--rule "..."] [--apply] [-o out.kvr] [--json]` | Synthesize contracts/invariants from code & plain-English rules and re-verify |
+| `kolvyr explain <file.kvr\|proof.json> [--strict] [--deny-effect S] [--require-pure] [--markdown] [--json]` | Emit 5-line Proof Receipt or Shields.io Markdown PR verification badge |
 | `kolvyr inspect <file.kvr>` | Report SoA layouts, hot/cold columns, bandwidth savings, SIMD & fusion |
 | `kolvyr emit-c <file.kvr> [--verified-elide-checks]` | Print generated C11 / AVX2 / BLAS / OpenMP source |
 | `kolvyr emit-cuda <file.kvr> [-o out.cu]` | Generate standalone CUDA/cuBLAS `.cu` kernels |
-| `kolvyr build <file.kvr> [-o out] [flags]` | Build native binary or shared lib (`--release`, `--vec-report`, `--cuda`, `--verified-elide-checks`, `--shared`, `--verified`, `--emit-python`, `--deny-effect S`, `--require-pure`, `--json`) |
+| `kolvyr build <file.kvr> [-o out] [flags]` | Build native binary, shared lib, or WebAssembly module (`--release`, `--vec-report`, `--cuda`, `--verified-elide-checks`, `--shared`, `--wasm`, `--emit-ts`, `--emit-wat`, `--verified`, `--emit-python`, `--deny-effect S`, `--require-pure`, `--json`) |
 | `kolvyr run <file.kvr> [--release] [--verified-elide-checks]` | Compile and execute a Kolvyr program |
 | `kolvyr test <file.kvr>` | Compile and run all `test "..."` blocks |
 | `kolvyr bench <file.kvr> [--verified-elide-checks]` | Compile with `--release` and execute benchmark |
-| `kolvyr mcp` | Start zero-dependency MCP JSON-RPC 2.0 stdio server (`verify`, `certify`, `inspect`, `emit_cuda`, `build_shared`) |
+| `kolvyr mcp` | Start zero-dependency MCP JSON-RPC 2.0 stdio server (8 tools incl. `spec`, `explain`, `build_wasm`) |
 
 ## Quick Start
 

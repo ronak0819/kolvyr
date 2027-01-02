@@ -55,3 +55,11 @@ jobs:
 
       - name: Test zero-syntax Python @kolvyr.shield decorator
         run: KOLVYR_BIN=./target/release/kolvyr PYTHONPATH=python python3 python/tests/test_shield.py
+
+      - name: Test spec synthesizer, 5-line proof receipt & WebAssembly/TypeScript target
+        run: |
+          ./target/release/kolvyr explain benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr --strict --require-pure
+          ./target/release/kolvyr explain benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr --strict --markdown > /tmp/demo2_badge.md
+          grep -q "Kolvyr_Verified" /tmp/demo2_badge.md
+          ./target/release/kolvyr build benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr --wasm --verified --require-pure --emit-ts --emit-wat -o /tmp/demo2.wasm
+          KOLVYR_BIN=./target/release/kolvyr node examples/wasm_edge_demo.mjs

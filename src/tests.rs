@@ -1,4 +1,4 @@
-use crate::{agent_json, cert, codegen, cuda_gen, ffi_gen, loader, mcp, mono, parser, sema, smt, soa_opt, toolchain, verify};
+use crate::{agent_json, cert, codegen, cuda_gen, ffi_gen, loader, mcp, mono, parser, sema, smt, soa_opt, spec, toolchain, verify, wasm_gen};
 use std::fs;
 use std::process::Command;
 
@@ -1745,5 +1745,276 @@ fn mcp_build_shared_end_to_end() {
     assert!(dir.join("mcp_demo.h").exists());
     assert!(dir.join("mcp_demo_kolvyr.py").exists());
     assert!(dir.join("mcp_demo.proof.json").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Kolvyr v0.5.0 — Upgrade 2 (Spec Synthesizer + Proof Receipt) & Upgrade 3 (Wasm + TS)
+// ---------------------------------------------------------------------------
+
+fn find_node() -> &'static str {
+    "node"
+}
+
+#[test]
+fn spec_synthesizer_repairs_unannotated_kernel_to_verified() {
+    let src = r#"
+export pure fn safe_div(a: f64, b: f64) -> f64 {
+    return a / b
+}
+
+export pure fn softmax_prob(x: f64, max_x: f64, sum_exp: f64, eps: f64) -> f64 {
+    return exp(x - max_x) / (sum_exp + eps)
+}
+
+export pure fn sum_prefix(xs: Vec<i64>, count: i64) -> i64 {
+    let total: i64 = 0
+    for i in 0..count {
+        total += xs[i]
+    }
+    return total
+}
+"#;
+    let mut prog = parser::parse(src).unwrap();
+    let env = sema::check(&mut prog).unwrap();
+    let _ = soa_opt::optimize_and_plan(&mut prog, &env);
+    let caps = sema::analyze_capabilities(&prog, &env);
+    let rep = spec::synthesize_spec("unannotated.kvr", src, &prog, &env, &caps, &[]);
+    assert!(rep.before_disproved + rep.before_unknown > 0, "expected failures before synthesis");
+    assert!(
+        rep.verified_after_patch,
+        "expected patched source to verify strictly.\nAfter: {}/{} ({} disproved, {} unknown)\nPatched:\n{}",
+        rep.after_proved, rep.after_total, rep.after_disproved, rep.after_unknown, rep.patched_source
+    );
+    assert_eq!(rep.after_disproved, 0);
+    assert_eq!(rep.after_unknown, 0);
+}
+
+#[test]
+fn spec_english_rules_translate_contracts_and_policy() {
+    let src = r#"
+export pure fn score(x: f64, max_x: f64, sum_exp: f64, eps: f64) -> f64 {
+    return exp(x - max_x) / (sum_exp + eps)
+}
+"#;
+    let rules = vec![
+        "eps must be positive".to_string(),
+        "x <= max_x".to_string(),
+        "sum_exp at least 1".to_string(),
+        "result between 0 and 1".to_string(),
+        "no network".to_string(),
+    ];
+    let mut prog = parser::parse(src).unwrap();
+    let env = sema::check(&mut prog).unwrap();
+    let caps = sema::analyze_capabilities(&prog, &env);
+    let rep = spec::synthesize_spec("score.kvr", src, &prog, &env, &caps, &rules);
+    assert!(rep.policy_hints.deny_effects.contains("Net"));
+    assert!(rep.patched_source.contains("eps > 0.0"), "{}", rep.patched_source);
+    assert!(rep.patched_source.contains("sum_exp >= 1.0"), "{}", rep.patched_source);
+    assert!(rep.patched_source.contains("r => r >= 0.0 && r <= 1.0"), "{}", rep.patched_source);
+    assert!(rep.verified_after_patch, "patched:\n{}", rep.patched_source);
+}
+
+#[test]
+fn explain_emits_5_line_receipt_and_markdown_pr_badge() {
+    let p = std::path::Path::new("benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr");
+    let (mut prog, src) = loader::load_program(p).unwrap();
+    let mut pol = sema::CapabilityPolicy::default();
+    pol.require_pure = true;
+    pol.deny_effects.insert("Net".into());
+    let env = sema::check_with_policy(&mut prog, &pol).unwrap();
+    let soa = soa_opt::optimize_and_plan(&mut prog, &env);
+    let caps = sema::analyze_capabilities(&prog, &env);
+    let vr = verify::verify_program(&prog, &env, true);
+    let exp = spec::explain_program("demo2.kvr", &src, &prog, &env, &vr, &caps, &soa, true, &pol);
+
+    let receipt = spec::render_explain_receipt(&exp);
+    let lines: Vec<&str> = receipt.trim_end().lines().collect();
+    assert_eq!(lines.len(), 5, "receipt must be exactly 5 lines:\n{}", receipt);
+    assert!(lines[0].contains("[CERTIFIED]"));
+    assert!(lines[2].contains("ZERO div-by-zero/bounds/domain bugs"));
+    assert!(lines[4].starts_with("Receipt: sha256:"));
+
+    let md = spec::render_explain_markdown(&exp);
+    assert!(md.contains("https://img.shields.io/badge/Kolvyr_Verified-"), "{}", md);
+    assert!(md.contains("Trust boundary"), "{}", md);
+
+    // Also test explain_cert_json round-trip
+    let c_code = codegen::emit_c_with_opts(
+        &prog,
+        &env,
+        &codegen::CodegenOptions {
+            test_mode: false,
+            elide_verified: true,
+            verified_fns: verify::verified_fn_set(&vr),
+            shared_lib: false,
+        },
+    );
+    let cu_code = cuda_gen::emit_cuda(&prog, &env);
+    let cert_json = cert::build_certificate_json(
+        "demo2.kvr",
+        &src,
+        &c_code,
+        &cu_code,
+        &prog,
+        &vr,
+        &caps,
+        &soa,
+        &cert::CertOptions { strict: true, policy: pol, binary_sha256: None },
+    );
+    let from_cert = spec::explain_cert_json(&cert_json).unwrap();
+    assert!(from_cert.certified);
+    assert_eq!(from_cert.proved, exp.proved);
+    assert_eq!(from_cert.receipt_lines.len(), 5);
+}
+
+#[test]
+fn wasm_leb128_and_sleb128_edge_cases() {
+    let mut b = Vec::new();
+    wasm_gen::encode_uleb128(0, &mut b);
+    assert_eq!(b, vec![0x00]);
+    b.clear();
+    wasm_gen::encode_uleb128(624485, &mut b);
+    assert_eq!(b, vec![0xE5, 0x8E, 0x26]);
+
+    let cases: &[(i64, &[u8])] = &[
+        (0, &[0x00]),
+        (-1, &[0x7F]),
+        (63, &[0x3F]),
+        (64, &[0xC0, 0x00]),
+        (-64, &[0x40]),
+        (-65, &[0xBF, 0x7F]),
+        (-123456, &[0xC0, 0xBB, 0x78]),
+        (i64::MAX, &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]),
+        (i64::MIN, &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7F]),
+    ];
+    for (val, expected) in cases {
+        b.clear();
+        wasm_gen::encode_sleb128(*val, &mut b);
+        assert_eq!(b.as_slice(), *expected, "sleb128 mismatch for {}", val);
+    }
+}
+
+#[test]
+fn wasm_end_to_end_executes_demo2_and_demo3_in_node() {
+    let dir = std::env::temp_dir().join(format!("kolvyr_wasm_ut_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    for (stem, rel_path) in [
+        ("demo2", "benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr"),
+        ("demo3", "benchmarks/yc_demo/demo3_verified_particles.kvr"),
+    ] {
+        let (mut prog, _) = loader::load_program(std::path::Path::new(rel_path)).unwrap();
+        let env = sema::check(&mut prog).unwrap();
+        let _ = soa_opt::optimize_and_plan(&mut prog, &env);
+        let caps = sema::analyze_capabilities(&prog, &env);
+        let vr = verify::verify_program(&prog, &env, true);
+        assert_eq!(vr.disproved, 0);
+        assert_eq!(vr.unknown, 0);
+        let wout = wasm_gen::emit_wasm_module(&prog, &env, true, &verify::verified_fn_set(&vr)).unwrap();
+        assert!(wout.wasm_bytes.starts_with(b"\0asm\x01\0\0\0"));
+        let sha = cert::sha256_hex(&wout.wasm_bytes);
+        let wasm_file = format!("{}.wasm", stem);
+        fs::write(dir.join(&wasm_file), &wout.wasm_bytes).unwrap();
+        let ts = wasm_gen::emit_ts_wrapper(&prog, &env, &wasm_file, true, &caps, &sha, true);
+        let js = wasm_gen::emit_ts_wrapper(&prog, &env, &wasm_file, true, &caps, &sha, false);
+        fs::write(dir.join(format!("{}.ts", stem)), &ts).unwrap();
+        fs::write(dir.join(format!("{}.mjs", stem)), &js).unwrap();
+        assert!(ts.contains("export interface KolvyrWasmModule"));
+    }
+
+    let runner = dir.join("run.mjs");
+    fs::write(
+        &runner,
+        r#"import assert from "node:assert/strict";
+import { loadKolvyrWasm as loadD2 } from "./demo2.mjs";
+import { loadKolvyrWasm as loadD3 } from "./demo3.mjs";
+const d2 = await loadD2();
+const p = d2.stable_softmax_prob(0.0, 2.0, 3.5, 1e-6);
+assert(Math.abs(p - Math.exp(-2.0) / (3.5 + 1e-6)) < 1e-12);
+assert.throws(() => d2.stable_softmax_prob(0.0, 2.0, 3.5, 0.0), RangeError);
+assert.throws(() => d2.stable_softmax_prob(NaN, 2.0, 3.5, 1e-6), RangeError);
+const xs = new Float64Array([2.0, 4.0]);
+d2.sinkhorn_row_norm(xs, 6.0, 2.0);
+assert(Math.abs(xs[0] - 0.25) < 1e-12 && Math.abs(xs[1] - 0.5) < 1e-12);
+const d3 = await loadD3();
+const n = 2;
+const zf = () => new Float64Array(n);
+const zi = () => new BigInt64Array(n);
+const x = new Float64Array([0.0, 1.0]);
+const vx = new Float64Array([1.0, 2.0]);
+const mass = new Float64Array([2.0, 4.0]);
+const alive = new BigInt64Array([1n, 0n]);
+d3.step_particles(x, zf(), zf(), vx, zf(), zf(), mass, zf(), zi(), zi(), alive, zf(), zf(), zf(), zf(), zf(), 0.5, 4.0);
+assert(Math.abs(vx[0] - 2.0) < 1e-12 && Math.abs(x[0] - 1.0) < 1e-12);
+assert(Math.abs(vx[1] - 2.0) < 1e-12 && Math.abs(x[1] - 1.0) < 1e-12);
+const e = d3.total_energy(x, zf(), zf(), vx, zf(), zf(), mass, zf(), zi(), zi(), alive, zf(), zf(), zf(), zf(), zf());
+assert(Math.abs(e - 4.0) < 1e-12);
+console.log("wasm_node_ok");
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(find_node()).arg(&runner).output().expect("node should run");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "node wasm execution failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "wasm_node_ok");
+}
+
+#[test]
+fn wasm_proof_gate_refuses_unverified_kernel() {
+    let src = "export pure fn bad(a: f64, b: f64) -> f64 { return a / b }";
+    let mut prog = parser::parse(src).unwrap();
+    let env = sema::check(&mut prog).unwrap();
+    let vr = verify::verify_program(&prog, &env, true);
+    assert!(vr.disproved > 0, "expected proof gate to catch unguarded division");
+}
+
+#[test]
+fn mcp_v05_spec_explain_and_build_wasm_tools() {
+    let list = mcp::handle_json_rpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
+    for tool in [
+        "kolvyr_verify",
+        "kolvyr_certify",
+        "kolvyr_inspect",
+        "kolvyr_emit_cuda",
+        "kolvyr_build_shared",
+        "kolvyr_spec",
+        "kolvyr_explain",
+        "kolvyr_build_wasm",
+    ] {
+        assert!(list.contains(tool), "missing MCP tool `{}`", tool);
+    }
+
+    let spec_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kolvyr_spec","arguments":{"code":"export pure fn safe_div(a: f64, b: f64) -> f64 { return a / b }","rules":["no network"]}}}"#;
+    let spec_res = mcp::handle_json_rpc_line(spec_req).unwrap();
+    assert!(spec_res.contains("\"isError\":false"), "{}", spec_res);
+    assert!(spec_res.contains("verified_after_patch\\\": true"), "{}", spec_res);
+
+    let exp_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"kolvyr_explain","arguments":{"format":"markdown","code":"export pure fn sq(x: f64) -> f64 ensures { r => r >= 0.0 } { return x * x }"}}}"#;
+    let exp_res = mcp::handle_json_rpc_line(exp_req).unwrap();
+    assert!(exp_res.contains("\"isError\":false"), "{}", exp_res);
+    assert!(exp_res.contains("Kolvyr_Verified"), "{}", exp_res);
+
+    let dir = std::env::temp_dir().join(format!("kolvyr_mcp_wasm_ut_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let dir_esc = dir.display().to_string().replace('\\', "\\\\");
+    let wasm_req = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"kolvyr_build_wasm","arguments":{{"name":"wmod","output_dir":"{}","emit_ts":true,"emit_wat":true,"strict":true,"require_pure":true,"code":"export pure fn safe_div(a: f64, b: f64) -> f64 requires {{ b != 0.0 }} {{ return a / b }}"}}}}}}"#,
+        dir_esc
+    );
+    let wasm_res = mcp::handle_json_rpc_line(&wasm_req).unwrap();
+    assert!(wasm_res.contains("\"isError\":false"), "{}", wasm_res);
+    assert!(dir.join("wmod.wasm").exists());
+    assert!(dir.join("wmod.ts").exists());
+    assert!(dir.join("wmod.mjs").exists());
+    assert!(dir.join("wmod.wat").exists());
+    assert!(dir.join("wmod.proof.json").exists());
     let _ = fs::remove_dir_all(&dir);
 }

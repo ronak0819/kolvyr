@@ -18,8 +18,10 @@ use crate::loader;
 use crate::mono;
 use crate::sema::{self, CapabilityPolicy};
 use crate::soa_opt;
+use crate::spec;
 use crate::toolchain;
 use crate::verify;
+use crate::wasm_gen;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -44,39 +46,53 @@ pub enum JsonVal {
 }
 
 impl JsonVal {
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             JsonVal::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             JsonVal::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    fn as_arr(&self) -> Option<&[JsonVal]> {
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonVal::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonVal::Num(n) if *n >= 0.0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_arr(&self) -> Option<&[JsonVal]> {
         match self {
             JsonVal::Arr(a) => Some(a.as_slice()),
             _ => None,
         }
     }
 
-    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
+    pub(crate) fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
         match self {
             JsonVal::Obj(o) => Some(o),
             _ => None,
         }
     }
 
-    fn get(&self, key: &str) -> Option<&JsonVal> {
+    pub(crate) fn get(&self, key: &str) -> Option<&JsonVal> {
         self.as_obj()?.get(key)
     }
 
-    fn to_json_string(&self) -> String {
+    pub(crate) fn to_json_string(&self) -> String {
         match self {
             JsonVal::Null => "null".into(),
             JsonVal::Bool(b) => if *b { "true" } else { "false" }.into(),
@@ -417,7 +433,7 @@ pub fn handle_json_rpc_line(line: &str) -> Option<String> {
     let resp = match method {
         "initialize" => {
             let result = format!(
-                "{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"kolvyr-mcp\",\"version\":\"0.4.0\"}}}}",
+                "{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"kolvyr-mcp\",\"version\":\"0.5.0\"}}}}",
             );
             rpc_ok(&id_json, &result)
         }
@@ -523,6 +539,51 @@ fn tools_list_json() -> String {
       },
       "required":["code"]
     }
+  },
+  {
+    "name":"kolvyr_spec",
+    "description":"Synthesize missing requires/ensures contracts and loop invariants from Kolvyr (.kvr) code and optional plain-English rules, patch the source, and re-verify before/after.",
+    "inputSchema":{
+      "type":"object",
+      "properties":{
+        "code":{"type":"string","description":"Kolvyr (.kvr) source code"},
+        "rules":{"type":"array","items":{"type":"string"},"description":"Plain-English rules (e.g. [\"eps must be positive\", \"result between 0 and 1\", \"no network\"])"}
+      },
+      "required":["code"]
+    }
+  },
+  {
+    "name":"kolvyr_explain",
+    "description":"Generate a 5-line Proof Receipt, Shields.io Markdown PR badge, or JSON summary from Kolvyr (.kvr) source code or an existing kolvyr.proof.cert.v1 JSON certificate.",
+    "inputSchema":{
+      "type":"object",
+      "properties":{
+        "code":{"type":"string","description":"Kolvyr (.kvr) source code"},
+        "cert_json":{"type":"string","description":"Existing kolvyr.proof.cert.v1 JSON string"},
+        "format":{"type":"string","description":"Output format: receipt | markdown | json (default: receipt)"},
+        "strict":{"type":"boolean","description":"Fail on unknown obligations (default: true)"},
+        "require_pure":{"type":"boolean","description":"Enforce pure-only code (default: false)"},
+        "deny_effects":{"type":"array","items":{"type":"string"},"description":"Forbidden service names"}
+      }
+    }
+  },
+  {
+    "name":"kolvyr_build_wasm",
+    "description":"Proof-gate verify and compile Kolvyr (.kvr) code directly to a standalone WebAssembly 1.0 binary (.wasm) with zero external Wasm toolchain, plus TypeScript (.ts), ESM JS (.mjs), optional WAT (.wat), and SHA-256 proof certificate (*.proof.json).",
+    "inputSchema":{
+      "type":"object",
+      "properties":{
+        "code":{"type":"string","description":"Kolvyr (.kvr) source code with export fn entrypoints"},
+        "name":{"type":"string","description":"Output module stem name (default: kolvyr_kernel)"},
+        "output_dir":{"type":"string","description":"Directory to write compiled artifacts (default: OS temp subdir)"},
+        "emit_ts":{"type":"boolean","description":"Emit .ts and .mjs wrappers (default: true)"},
+        "emit_wat":{"type":"boolean","description":"Emit human-readable .wat summary (default: false)"},
+        "strict":{"type":"boolean","description":"Fail on unknown obligations (default: true)"},
+        "require_pure":{"type":"boolean","description":"Enforce pure-only code (default: false)"},
+        "deny_effects":{"type":"array","items":{"type":"string"},"description":"Forbidden service names"}
+      },
+      "required":["code"]
+    }
   }
 ]}"#.replace('\n', "")
 }
@@ -564,6 +625,9 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> (String, bool) {
         "kolvyr_inspect" => tool_inspect(args),
         "kolvyr_emit_cuda" => tool_emit_cuda(args),
         "kolvyr_build_shared" => tool_build_shared(args),
+        "kolvyr_spec" => tool_spec(args),
+        "kolvyr_explain" => tool_explain(args),
+        "kolvyr_build_wasm" => tool_build_wasm(args),
         other => (
             format!("{{\"ok\":false,\"error\":\"unknown tool `{}`\"}}", json_esc(other)),
             true,
@@ -899,5 +963,226 @@ fn tool_build_shared(args: Option<&JsonVal>) -> (String, bool) {
         caps.pure
     );
     let _ = Path::new("");
+    (out, false)
+}
+
+fn tool_spec(args: Option<&JsonVal>) -> (String, bool) {
+    let code = match args.and_then(|a| a.get("code")).and_then(JsonVal::as_str) {
+        Some(c) => c,
+        None => return ("{\"ok\":false,\"error\":\"missing required argument `code`\"}".into(), true),
+    };
+    let rules: Vec<String> = args
+        .and_then(|a| a.get("rules"))
+        .and_then(JsonVal::as_arr)
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+
+    let tmp = match TempFile::new("spec", "kvr", code) {
+        Ok(t) => t,
+        Err(e) => return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)), true),
+    };
+    let (mut program, source) = match loader::load_program(&tmp.path) {
+        Ok(x) => x,
+        Err(e) => return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)), true),
+    };
+    mono::monomorphize(&mut program);
+    let env = match sema::check(&mut program) {
+        Ok(e) => e,
+        Err(ds) => {
+            return (
+                agent_json::render_check_json("<mcp_input.kvr>", &source, false, None, &ds, None),
+                true,
+            );
+        }
+    };
+    let _ = soa_opt::optimize_and_plan(&mut program, &env);
+    let caps = sema::analyze_capabilities(&program, &env);
+    let rep = spec::synthesize_spec("<mcp_input.kvr>", &source, &program, &env, &caps, &rules);
+    (spec::render_spec_json(&rep), !rep.verified_after_patch)
+}
+
+fn tool_explain(args: Option<&JsonVal>) -> (String, bool) {
+    let format_mode = args
+        .and_then(|a| a.get("format"))
+        .and_then(JsonVal::as_str)
+        .unwrap_or("receipt");
+    let rep = if let Some(cj) = args.and_then(|a| a.get("cert_json")).and_then(JsonVal::as_str) {
+        match spec::explain_cert_json(cj) {
+            Ok(r) => r,
+            Err(e) => return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)), true),
+        }
+    } else if let Some(code) = args.and_then(|a| a.get("code")).and_then(JsonVal::as_str) {
+        let strict = args.and_then(|a| a.get("strict")).and_then(JsonVal::as_bool).unwrap_or(true);
+        let policy = extract_policy(args);
+        let tmp = match TempFile::new("explain", "kvr", code) {
+            Ok(t) => t,
+            Err(e) => return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)), true),
+        };
+        let (mut program, source) = match loader::load_program(&tmp.path) {
+            Ok(x) => x,
+            Err(e) => return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)), true),
+        };
+        mono::monomorphize(&mut program);
+        let env = match sema::check_with_policy(&mut program, &policy) {
+            Ok(e) => e,
+            Err(ds) => {
+                return (
+                    agent_json::render_check_json("<mcp_input.kvr>", &source, false, None, &ds, None),
+                    true,
+                );
+            }
+        };
+        let soa = soa_opt::optimize_and_plan(&mut program, &env);
+        let caps = sema::analyze_capabilities(&program, &env);
+        let vr = verify::verify_program(&program, &env, strict);
+        spec::explain_program("<mcp_input.kvr>", &source, &program, &env, &vr, &caps, &soa, strict, &policy)
+    } else {
+        return ("{\"ok\":false,\"error\":\"provide either `code` or `cert_json`\"}".into(), true);
+    };
+
+    let text = match format_mode {
+        "markdown" | "pr-badge" => spec::render_explain_markdown(&rep),
+        "json" => spec::render_explain_json(&rep),
+        _ => spec::render_explain_receipt(&rep),
+    };
+    (text, !rep.certified)
+}
+
+fn tool_build_wasm(args: Option<&JsonVal>) -> (String, bool) {
+    let code = match args.and_then(|a| a.get("code")).and_then(JsonVal::as_str) {
+        Some(c) => c,
+        None => return ("{\"ok\":false,\"error\":\"missing required argument `code`\"}".into(), true),
+    };
+    let stem = sanitize_stem(
+        args.and_then(|a| a.get("name"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("kolvyr_kernel"),
+    );
+    let strict = args.and_then(|a| a.get("strict")).and_then(JsonVal::as_bool).unwrap_or(true);
+    let emit_ts = args.and_then(|a| a.get("emit_ts")).and_then(JsonVal::as_bool).unwrap_or(true);
+    let emit_wat = args.and_then(|a| a.get("emit_wat")).and_then(JsonVal::as_bool).unwrap_or(false);
+    let policy = extract_policy(args);
+
+    let out_dir: PathBuf = match args.and_then(|a| a.get("output_dir")).and_then(JsonVal::as_str) {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            std::env::temp_dir().join(format!("kolvyr_mcp_wasm_{}_{}", std::process::id(), id))
+        }
+    };
+    if let Err(e) = fs::create_dir_all(&out_dir) {
+        return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&format!("failed to create output_dir: {}", e))), true);
+    }
+
+    let tmp_kvr = match TempFile::new("wasm", "kvr", code) {
+        Ok(t) => t,
+        Err(e) => return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)), true),
+    };
+    let (mut program, source) = match loader::load_program(&tmp_kvr.path) {
+        Ok(x) => x,
+        Err(e) => return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)), true),
+    };
+    mono::monomorphize(&mut program);
+    let env = match sema::check_with_policy(&mut program, &policy) {
+        Ok(e) => e,
+        Err(ds) => {
+            return (
+                agent_json::render_build_json("<mcp_input.kvr>", &source, false, None, None, &ds),
+                true,
+            );
+        }
+    };
+    let soa_report = soa_opt::optimize_and_plan(&mut program, &env);
+    let caps = sema::analyze_capabilities(&program, &env);
+    let vr = verify::verify_program(&program, &env, strict);
+    if vr.disproved > 0 || (strict && vr.unknown > 0) {
+        return (
+            agent_json::render_verify_json(&vr, &caps, "<mcp_input.kvr>", &source, strict, &[]),
+            true,
+        );
+    }
+
+    let verified_fns = verify::verified_fn_set(&vr);
+    let wout = match wasm_gen::emit_wasm_module(&program, &env, true, &verified_fns) {
+        Ok(w) => w,
+        Err(e) => return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)), true),
+    };
+    let wasm_filename = format!("{}.wasm", stem);
+    let wasm_path = out_dir.join(&wasm_filename);
+    if let Err(e) = fs::write(&wasm_path, &wout.wasm_bytes) {
+        return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e.to_string())), true);
+    }
+    let wasm_sha = cert::sha256_hex(&wout.wasm_bytes);
+
+    let mut ts_json = "null".to_string();
+    let mut js_json = "null".to_string();
+    if emit_ts {
+        let tp = out_dir.join(format!("{}.ts", stem));
+        let jp = out_dir.join(format!("{}.mjs", stem));
+        let ts_code = wasm_gen::emit_ts_wrapper(&program, &env, &wasm_filename, true, &caps, &wasm_sha, true);
+        let js_code = wasm_gen::emit_ts_wrapper(&program, &env, &wasm_filename, true, &caps, &wasm_sha, false);
+        if let Err(e) = fs::write(&tp, &ts_code) {
+            return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e.to_string())), true);
+        }
+        if let Err(e) = fs::write(&jp, &js_code) {
+            return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e.to_string())), true);
+        }
+        ts_json = format!("\"{}\"", json_esc(&tp.display().to_string()));
+        js_json = format!("\"{}\"", json_esc(&jp.display().to_string()));
+    }
+
+    let mut wat_json = "null".to_string();
+    if emit_wat {
+        let wp = out_dir.join(format!("{}.wat", stem));
+        if let Err(e) = fs::write(&wp, &wout.wat_text) {
+            return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e.to_string())), true);
+        }
+        wat_json = format!("\"{}\"", json_esc(&wp.display().to_string()));
+    }
+
+    let c_code = codegen::emit_c_with_opts(
+        &program,
+        &env,
+        &codegen::CodegenOptions {
+            test_mode: false,
+            elide_verified: true,
+            verified_fns,
+            shared_lib: false,
+        },
+    );
+    let cuda_code = cuda_gen::emit_cuda(&program, &env);
+    let cert_json = cert::build_certificate_json(
+        "<mcp_input.kvr>",
+        &source,
+        &c_code,
+        &cuda_code,
+        &program,
+        &vr,
+        &caps,
+        &soa_report,
+        &cert::CertOptions { strict, policy, binary_sha256: Some(wasm_sha.clone()) },
+    );
+    let cert_path = out_dir.join(format!("{}.proof.json", stem));
+    if let Err(e) = fs::write(&cert_path, &cert_json) {
+        return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e.to_string())), true);
+    }
+
+    let out = format!(
+        "{{\n  \"ok\": true,\n  \"wasm\": \"{}\",\n  \"wasm_bytes\": {},\n  \"wasm_sha256\": \"{}\",\n  \"ts_wrapper\": {},\n  \"js_wrapper\": {},\n  \"wat\": {},\n  \"proof_cert\": \"{}\",\n  \"exports\": {},\n  \"imports\": {},\n  \"summary\": {{ \"total\": {}, \"proved\": {}, \"disproved\": {}, \"unknown\": {}, \"pure\": {} }}\n}}",
+        json_esc(&wasm_path.display().to_string()),
+        wout.wasm_bytes.len(),
+        wasm_sha,
+        ts_json,
+        js_json,
+        wat_json,
+        json_esc(&cert_path.display().to_string()),
+        format!("[{}]", wout.exports.iter().map(|s| format!("\"{}\"", json_esc(s))).collect::<Vec<_>>().join(",")),
+        format!("[{}]", wout.imports.iter().map(|s| format!("\"{}\"", json_esc(s))).collect::<Vec<_>>().join(",")),
+        vr.total,
+        vr.proved,
+        vr.disproved,
+        vr.unknown,
+        caps.pure
+    );
     (out, false)
 }

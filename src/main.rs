@@ -13,8 +13,10 @@ mod sema;
 mod smt;
 mod soa_opt;
 mod span;
+mod spec;
 mod toolchain;
 mod verify;
+mod wasm_gen;
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +38,8 @@ fn main() {
         "check" => cmd_check(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
         "certify" => cmd_certify(&args[2..]),
+        "spec" => cmd_spec(&args[2..]),
+        "explain" => cmd_explain(&args[2..]),
         "inspect" => cmd_inspect(&args[2..]),
         "emit-c" => cmd_emit_c(&args[2..]),
         "emit-cuda" => cmd_emit_cuda(&args[2..]),
@@ -49,7 +53,7 @@ fn main() {
             Ok(())
         }
         "-V" | "--version" => {
-            println!("kolvyr 0.4.0 (MCP Server + Python @kolvyr.shield + Verified Contracts + SMT/Z3 + Capability Sandboxing + Python FFI + SoA + AVX2 + BLAS + CUDA/cuBLAS)");
+            println!("kolvyr 0.5.0 (Spec Synthesizer + 5-Line Proof Receipt + WebAssembly/TS + MCP Server + Python @kolvyr.shield + Verified Contracts + SMT/Z3 + Capability Sandboxing + Python FFI + SoA + AVX2 + BLAS + CUDA/cuBLAS)");
             Ok(())
         }
         other => Err(format!("unknown command `{}`. Run `kolvyr --help` for usage.", other)),
@@ -63,7 +67,7 @@ fn main() {
 
 fn print_usage() {
     println!(
-        r#"Kolvyr 0.4.0 — Verified, Sandboxed AVX2/OpenMP/CUDA Shield for AI Agents & Vibe Coders
+        r#"Kolvyr 0.5.0 — Verified, Sandboxed AVX2/OpenMP/CUDA/Wasm Shield for AI Agents & Vibe Coders
 
 USAGE:
     kolvyr <COMMAND> [OPTIONS]
@@ -76,13 +80,18 @@ COMMANDS:
                                        Prove contracts, bounds, div-by-zero & math domains
     certify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]
                                        Emit SHA-256 verifiable proof certificate (*.proof.json)
+    spec <file.kvr> [--rule "..."] [--apply] [-o out.kvr] [--json]
+                                       Synthesize contracts/invariants from code & plain-English rules
+    explain <file.kvr|proof.json> [--strict] [--deny-effect S] [--require-pure] [--markdown] [--json]
+                                       Emit 5-line Proof Receipt or GitHub PR verification badge
     inspect <file.kvr>                 Show SoA layouts, hot-column pruning & sweep fusion
     emit-c <file.kvr> [--verified-elide-checks]
                                        Print generated C11/SIMD/BLAS/OpenMP source
     emit-cuda <file.kvr> [-o out.cu]   Generate standalone CUDA/cuBLAS (.cu) kernels
-    build <file.kvr> [-o out] [flags]  Compile binary or shared library:
+    build <file.kvr> [-o out] [flags]  Compile binary, shared library, or WebAssembly module:
                                        --release, --vec-report, --cuda, --verified-elide-checks,
                                        --shared, --verified, --emit-python,
+                                       --wasm, --emit-ts, --emit-wat,
                                        --deny-effect S, --require-pure, --json
     run <file.kvr> [--release] [--verified-elide-checks]
                                        Compile and run a Kolvyr program
@@ -414,6 +423,114 @@ fn cmd_certify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_spec(args: &[String]) -> Result<(), String> {
+    let mut file: Option<String> = None;
+    let mut rules: Vec<String> = Vec::new();
+    let mut apply = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rule" => {
+                i += 1;
+                let r = args.get(i).ok_or("missing rule text after `--rule`")?;
+                rules.push(r.clone());
+            }
+            "--apply" => apply = true,
+            "-o" => {
+                i += 1;
+                let o = args.get(i).ok_or("missing path after `-o`")?;
+                out_path = Some(PathBuf::from(o));
+            }
+            "--json" => json = true,
+            x if x.starts_with('-') => return Err(format!("unknown flag `{}`", x)),
+            x => file = Some(x.to_string()),
+        }
+        i += 1;
+    }
+    let file = file.ok_or("usage: kolvyr spec <file.kvr> [--rule \"...\"] [--apply] [-o out.kvr] [--json]")?;
+    let (mut program, source) = loader::load_program(Path::new(&file))?;
+    mono::monomorphize(&mut program);
+    let env = sema::check(&mut program)
+        .map_err(|ds| span::render_diagnostics(&ds, &file, &source))?;
+    let _ = soa_opt::optimize_and_plan(&mut program, &env);
+    let caps = sema::analyze_capabilities(&program, &env);
+    let rep = spec::synthesize_spec(&file, &source, &program, &env, &caps, &rules);
+
+    if let Some(op) = &out_path {
+        fs::write(op, &rep.patched_source)
+            .map_err(|e| format!("failed to write `{}`: {}", op.display(), e))?;
+    } else if apply {
+        fs::write(&file, &rep.patched_source)
+            .map_err(|e| format!("failed to write `{}`: {}", file, e))?;
+    }
+
+    if json {
+        print!("{}", spec::render_spec_json(&rep));
+    } else {
+        print!("{}", spec::render_spec_human(&rep));
+        if let Some(op) = out_path {
+            println!("\nPatched source written to `{}`", op.display());
+        } else if apply {
+            println!("\nPatched `{}` in place.", file);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_explain(args: &[String]) -> Result<(), String> {
+    let mut file: Option<String> = None;
+    let mut strict = false;
+    let mut markdown = false;
+    let mut json = false;
+    let mut policy = sema::CapabilityPolicy::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--strict" => strict = true,
+            "--markdown" | "--pr-badge" => markdown = true,
+            "--json" => json = true,
+            "--require-pure" => policy.require_pure = true,
+            "--deny-effect" => {
+                i += 1;
+                let svc = args.get(i).ok_or("missing service name after `--deny-effect`")?;
+                policy.deny_effects.insert(svc.clone());
+            }
+            x if x.starts_with('-') => return Err(format!("unknown flag `{}`", x)),
+            x => file = Some(x.to_string()),
+        }
+        i += 1;
+    }
+    let file = file.ok_or("usage: kolvyr explain <file.kvr|proof.json> [--strict] [--deny-effect S] [--require-pure] [--markdown] [--json]")?;
+
+    let rep = if file.ends_with(".json") {
+        let content = fs::read_to_string(&file).map_err(|e| format!("failed to read `{}`: {}", file, e))?;
+        spec::explain_cert_json(&content)?
+    } else {
+        let (mut program, source) = loader::load_program(Path::new(&file))?;
+        mono::monomorphize(&mut program);
+        let env = sema::check_with_policy(&mut program, &policy)
+            .map_err(|ds| span::render_diagnostics(&ds, &file, &source))?;
+        let soa = soa_opt::optimize_and_plan(&mut program, &env);
+        let caps = sema::analyze_capabilities(&program, &env);
+        let vr = verify::verify_program(&program, &env, strict);
+        spec::explain_program(&file, &source, &program, &env, &vr, &caps, &soa, strict, &policy)
+    };
+
+    if json {
+        print!("{}", spec::render_explain_json(&rep));
+    } else if markdown {
+        print!("{}", spec::render_explain_markdown(&rep));
+    } else {
+        print!("{}", spec::render_explain_receipt(&rep));
+    }
+    if !rep.certified {
+        process::exit(1);
+    }
+    Ok(())
+}
+
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     let file = args.first().ok_or("usage: kolvyr inspect <file.kvr>")?;
     let (_, _, report, _, _) = load_and_compile(file, false, false)?;
@@ -502,6 +619,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut cuda = false;
     let mut elide_verified = false;
     let mut shared = false;
+    let mut wasm = false;
+    let mut emit_ts = false;
+    let mut emit_wat = false;
     let mut require_verified = false;
     let mut emit_python = false;
     let mut json = false;
@@ -520,6 +640,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--cuda" => cuda = true,
             "--verified-elide-checks" => elide_verified = true,
             "--shared" => shared = true,
+            "--wasm" => wasm = true,
+            "--emit-ts" => emit_ts = true,
+            "--emit-wat" => emit_wat = true,
             "--verified" => {
                 require_verified = true;
                 elide_verified = true;
@@ -538,7 +661,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let file = file.ok_or("usage: kolvyr build <file.kvr> [-o out] [--release] [--vec-report] [--cuda] [--verified-elide-checks] [--shared] [--verified] [--emit-python] [--deny-effect S] [--require-pure] [--json]")?;
+    let file = file.ok_or("usage: kolvyr build <file.kvr> [-o out] [--release] [--vec-report] [--cuda] [--verified-elide-checks] [--shared] [--wasm] [--emit-ts] [--emit-wat] [--verified] [--emit-python] [--deny-effect S] [--require-pure] [--json]")?;
     let (mut program, source) = loader::load_program(Path::new(&file))?;
     mono::monomorphize(&mut program);
     let env = match sema::check_with_policy(&mut program, &policy) {
@@ -576,7 +699,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
 
     let stem = Path::new(&file).file_stem().and_then(|s| s.to_str()).unwrap_or("out");
     let out_exe = out_path.unwrap_or_else(|| {
-        if shared {
+        if wasm {
+            PathBuf::from(format!("{}.wasm", stem))
+        } else if shared {
             if cfg!(windows) {
                 PathBuf::from(format!("{}.dll", stem))
             } else {
@@ -589,6 +714,68 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         }
     });
 
+    if wasm {
+        let wout = wasm_gen::emit_wasm_module(&program, &env, require_verified, &verified_fns)?;
+        if let Some(parent) = out_exe.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| format!("failed to create `{}`: {}", parent.display(), e))?;
+        }
+        fs::write(&out_exe, &wout.wasm_bytes)
+            .map_err(|e| format!("failed to write `{}`: {}", out_exe.display(), e))?;
+        let wasm_sha = cert::sha256_hex(&wout.wasm_bytes);
+        let out_dir = out_exe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let out_stem = out_exe.file_stem().and_then(|s| s.to_str()).unwrap_or(stem);
+        let wasm_filename = out_exe.file_name().and_then(|s| s.to_str()).unwrap_or("out.wasm");
+
+        let mut ts_path: Option<String> = None;
+        let mut js_path: Option<String> = None;
+        let mut wat_path: Option<String> = None;
+
+        if emit_ts {
+            let tp = out_dir.join(format!("{}.ts", out_stem));
+            let jp = out_dir.join(format!("{}.mjs", out_stem));
+            let ts_code = wasm_gen::emit_ts_wrapper(&program, &env, wasm_filename, require_verified, &caps, &wasm_sha, true);
+            let js_code = wasm_gen::emit_ts_wrapper(&program, &env, wasm_filename, require_verified, &caps, &wasm_sha, false);
+            fs::write(&tp, &ts_code).map_err(|e| format!("failed to write `{}`: {}", tp.display(), e))?;
+            fs::write(&jp, &js_code).map_err(|e| format!("failed to write `{}`: {}", jp.display(), e))?;
+            ts_path = Some(tp.display().to_string());
+            js_path = Some(jp.display().to_string());
+        }
+        if emit_wat {
+            let wp = out_dir.join(format!("{}.wat", out_stem));
+            fs::write(&wp, &wout.wat_text).map_err(|e| format!("failed to write `{}`: {}", wp.display(), e))?;
+            wat_path = Some(wp.display().to_string());
+        }
+
+        if json {
+            let art = agent_json::BuildArtifacts {
+                output: out_exe.display().to_string(),
+                shared: false,
+                wasm: true,
+                header: None,
+                python_wrapper: None,
+                ts_wrapper: ts_path,
+                js_wrapper: js_path,
+                wat: wat_path,
+                verified: require_verified,
+                elided_fns: verified_fns.len(),
+            };
+            print!("{}", agent_json::render_build_json(&file, &source, true, Some(&art), Some(&caps), &[]));
+        } else {
+            println!(
+                "Built WebAssembly module `{}` ({} bytes, {} exports, {} imports{})",
+                out_exe.display(),
+                wout.wasm_bytes.len(),
+                wout.exports.len(),
+                wout.imports.len(),
+                if require_verified { ", VERIFIED proof-gated" } else { "" }
+            );
+            if let Some(t) = &ts_path { println!("  TypeScript: {}", t); }
+            if let Some(j) = &js_path { println!("  ESM JS:     {}", j); }
+            if let Some(w) = &wat_path { println!("  WAT:        {}", w); }
+        }
+        return Ok(());
+    }
+
     if cuda {
         let cuda_code = cuda_gen::emit_cuda(&program, &env);
         let cu_path = out_exe.with_extension("cu");
@@ -598,8 +785,12 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             let art = agent_json::BuildArtifacts {
                 output: out_exe.display().to_string(),
                 shared: false,
+                wasm: false,
                 header: None,
                 python_wrapper: None,
+                ts_wrapper: None,
+                js_wrapper: None,
+                wat: None,
                 verified: require_verified,
                 elided_fns: verified_fns.len(),
             };
@@ -652,8 +843,12 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let art = agent_json::BuildArtifacts {
             output: out_exe.display().to_string(),
             shared,
+            wasm: false,
             header: header_path,
             python_wrapper: py_path,
+            ts_wrapper: None,
+            js_wrapper: None,
+            wat: None,
             verified: require_verified,
             elided_fns: verified_fns.len(),
         };

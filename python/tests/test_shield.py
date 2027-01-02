@@ -97,6 +97,26 @@ class TestKolvyrShield(unittest.TestCase):
         scale_add(py_list, 2.0, 0.5)
         self.assertEqual([round(v, 6) for v in py_list], [2.5, 4.5, 6.5, 8.5])
 
+    def test_auto_spec_english_rules_receipt_and_pr_badge(self) -> None:
+        @kolvyr.shield(
+            rules=["x <= max_x", "sum_exp at least 1", "eps must be positive", "result between 0 and 1", "no network"],
+            auto_spec=True,
+            cache_dir=self.cache,
+        )
+        def auto_softmax(x: float, max_x: float, sum_exp: float, eps: float) -> float:
+            return math.exp(x - max_x) / (sum_exp + eps)
+
+        p = auto_softmax(0.0, 1.0, 2.0, 1e-6)
+        self.assertGreaterEqual(p, 0.0)
+        self.assertLessEqual(p, 1.0)
+        receipt = kolvyr.explain(auto_softmax)
+        lines = receipt.strip().splitlines()
+        self.assertEqual(len(lines), 5, receipt)
+        self.assertIn("[CERTIFIED]", lines[0])
+        self.assertIn("sha256:", lines[4])
+        badge = kolvyr.explain(auto_softmax, markdown=True)
+        self.assertIn("https://img.shields.io/badge/Kolvyr_Verified-", badge)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

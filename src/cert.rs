@@ -187,7 +187,7 @@ pub fn build_certificate_json(
 
     let body = format!(
         r#"  "schema": "kolvyr.proof.cert.v1",
-  "kolvyr_version": "0.3.0",
+  "kolvyr_version": "0.5.0",
   "status": "certified",
   "source_file": "{file}",
   "source_sha256": "{src_hash}",

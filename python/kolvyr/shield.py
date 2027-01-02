@@ -1,4 +1,4 @@
-"""Zero-syntax `@kolvyr.shield` Python decorator backed by Kolvyr v0.4."""
+"""Zero-syntax `@kolvyr.shield` Python decorator backed by Kolvyr v0.5."""
 from __future__ import annotations
 
 import array
@@ -75,11 +75,32 @@ def _load_wrapper_module(wrapper_path: Path, mod_name: str) -> Any:
     return mod
 
 
+def explain(fn: Callable[..., Any], *, markdown: bool = False) -> str:
+    """Return the 5-line Proof Receipt (or Shields.io PR badge Markdown) for a `@kolvyr.shield` function."""
+    if markdown and hasattr(fn, "pr_badge"):
+        return str(getattr(fn, "pr_badge"))
+    if hasattr(fn, "receipt"):
+        return str(getattr(fn, "receipt"))
+    cert_path = getattr(fn, "cert_path", None)
+    if not cert_path:
+        raise ValueError(f"`{fn}` is not a @kolvyr.shield-decorated function")
+    kolvyr_bin = find_kolvyr_bin()
+    cmd = [str(kolvyr_bin), "explain", str(cert_path)]
+    if markdown:
+        cmd.append("--markdown")
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"kolvyr explain failed:\n{res.stdout}\n{res.stderr}")
+    return res.stdout
+
+
 def shield(
     *,
     requires: list[str] | None = None,
     ensures: list[str] | None = None,
     invariants: list[str] | None = None,
+    rules: list[str] | None = None,
+    auto_spec: bool = False,
     deny: list[str] | None = None,
     pure: bool = True,
     strict: bool = True,
@@ -87,12 +108,15 @@ def shield(
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Verify, capability-sandbox, and compile a Python function into a native AVX2/OpenMP library.
 
-    Example:
-        import kolvyr
+    Supports plain-English rules (`rules=["eps must be positive", "result between 0 and 1", "no network"]`)
+    and automatic contract synthesis (`auto_spec=True`). Attaches `.receipt` (5-line Proof Receipt)
+    and `.pr_badge` (Shields.io PR Markdown) to the returned callable.
 
-        @kolvyr.shield(requires=["eps > 0.0", "x <= max_x", "sum_exp >= 1.0"],
-                       ensures=["r >= 0.0 and r <= 1.0"],
-                       deny=["Net", "FileSystem"])
+    Example:
+        import math, kolvyr
+
+        @kolvyr.shield(rules=["x <= max_x", "sum_exp >= 1.0", "eps must be positive", "no network"],
+                       auto_spec=True)
         def stable_softmax_prob(x: float, max_x: float, sum_exp: float, eps: float) -> float:
             return math.exp(x - max_x) / (sum_exp + eps)
     """
@@ -100,6 +124,7 @@ def shield(
     req_list = list(requires or [])
     ens_list = list(ensures or [])
     inv_list = list(invariants or [])
+    rule_list = list(rules or [])
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         tr = transpile_function(
@@ -114,6 +139,8 @@ def shield(
         key_material = json.dumps(
             {
                 "kvr": tr.kvr_source,
+                "rules": rule_list,
+                "auto_spec": auto_spec,
                 "strict": strict,
                 "pure": pure,
                 "deny": deny_list,
@@ -131,16 +158,48 @@ def shield(
         lib_path = work_dir / f"{stem}{_lib_ext()}"
         wrapper_path = work_dir / f"{stem}_kolvyr.py"
         cert_path = work_dir / f"{stem}.proof.json"
+        receipt_path = work_dir / f"{stem}.receipt.txt"
+        badge_path = work_dir / f"{stem}.badge.md"
 
-        policy_flags: list[str] = []
-        if pure:
-            policy_flags.append("--require-pure")
-        for svc in deny_list:
-            policy_flags.extend(["--deny-effect", svc])
+        effective_pure = pure
+        effective_deny = list(deny_list)
 
-        cache_hit = lib_path.exists() and wrapper_path.exists() and cert_path.exists()
+        cache_hit = (
+            lib_path.exists()
+            and wrapper_path.exists()
+            and cert_path.exists()
+            and receipt_path.exists()
+            and badge_path.exists()
+        )
         if not cache_hit:
-            kvr_path.write_text(tr.kvr_source, encoding="utf-8")
+            kvr_source = tr.kvr_source
+            kvr_path.write_text(kvr_source, encoding="utf-8")
+
+            # 0. Optional Upgrade 2: plain-English rule translation + automatic spec synthesis
+            if rule_list or auto_spec:
+                s_cmd = [str(kolvyr_bin), "spec", str(kvr_path), "--json"]
+                for r in rule_list:
+                    s_cmd.extend(["--rule", r])
+                s_res = subprocess.run(s_cmd, capture_output=True, text=True)
+                if s_res.returncode == 0 and s_res.stdout.strip():
+                    s_data = json.loads(s_res.stdout)
+                    patched = s_data.get("patched_source")
+                    if patched:
+                        kvr_source = patched
+                        kvr_path.write_text(kvr_source, encoding="utf-8")
+                    hints = s_data.get("policy_hints", {})
+                    if hints.get("require_pure"):
+                        effective_pure = True
+                    for d in hints.get("deny_effects", []):
+                        if d not in effective_deny:
+                            effective_deny.append(d)
+                    effective_deny.sort()
+
+            policy_flags: list[str] = []
+            if effective_pure:
+                policy_flags.append("--require-pure")
+            for svc in effective_deny:
+                policy_flags.extend(["--deny-effect", svc])
 
             # 1. Verify + capability-sandbox in JSON mode
             v_cmd = [str(kolvyr_bin), "verify", str(kvr_path), "--json"]
@@ -176,7 +235,7 @@ def shield(
                     diagnostics=diags,
                     counterexample=cex,
                     repair_hint=hint,
-                    kvr_source=tr.kvr_source,
+                    kvr_source=kvr_source,
                 )
 
             # 2. Proof-gate compile native shared library + Python ctypes wrapper
@@ -217,6 +276,19 @@ def shield(
                     f"Kolvyr certify failed for `{tr.fn_name}`:\n{c_res.stdout}\n{c_res.stderr}"
                 )
 
+            # 4. Generate & cache 5-line Proof Receipt + Markdown PR badge
+            e_cmd = [str(kolvyr_bin), "explain", str(cert_path)]
+            e_res = subprocess.run(e_cmd, capture_output=True, text=True)
+            m_res = subprocess.run(e_cmd + ["--markdown"], capture_output=True, text=True)
+            receipt_text = e_res.stdout if e_res.returncode == 0 else ""
+            badge_text = m_res.stdout if m_res.returncode == 0 else ""
+            receipt_path.write_text(receipt_text, encoding="utf-8")
+            badge_path.write_text(badge_text, encoding="utf-8")
+        else:
+            kvr_source = kvr_path.read_text(encoding="utf-8") if kvr_path.exists() else tr.kvr_source
+            receipt_text = receipt_path.read_text(encoding="utf-8")
+            badge_text = badge_path.read_text(encoding="utf-8")
+
         cert_data = json.loads(cert_path.read_text(encoding="utf-8"))
         mod = _load_wrapper_module(wrapper_path, f"_kolvyr_shield_{stem}")
         native_fn = getattr(mod, tr.fn_name)
@@ -244,7 +316,9 @@ def shield(
         wrapped.verified = True  # type: ignore[attr-defined]
         wrapped.cache_hit = cache_hit  # type: ignore[attr-defined]
         wrapped.proof_cert = cert_data  # type: ignore[attr-defined]
-        wrapped.kvr_source = tr.kvr_source  # type: ignore[attr-defined]
+        wrapped.receipt = receipt_text  # type: ignore[attr-defined]
+        wrapped.pr_badge = badge_text  # type: ignore[attr-defined]
+        wrapped.kvr_source = kvr_source  # type: ignore[attr-defined]
         wrapped.library_path = str(lib_path)  # type: ignore[attr-defined]
         wrapped.cert_path = str(cert_path)  # type: ignore[attr-defined]
         return wrapped

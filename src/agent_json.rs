@@ -7,8 +7,12 @@ use crate::verify::VerifyReport;
 pub struct BuildArtifacts {
     pub output: String,
     pub shared: bool,
+    pub wasm: bool,
     pub header: Option<String>,
     pub python_wrapper: Option<String>,
+    pub ts_wrapper: Option<String>,
+    pub js_wrapper: Option<String>,
+    pub wat: Option<String>,
     pub verified: bool,
     pub elided_fns: usize,
 }
@@ -254,12 +258,28 @@ pub fn render_build_json(
                 Some(p) => format!("\"{}\"", json_esc(p)),
                 None => "null".into(),
             };
+            let ts = match &a.ts_wrapper {
+                Some(p) => format!("\"{}\"", json_esc(p)),
+                None => "null".into(),
+            };
+            let js = match &a.js_wrapper {
+                Some(p) => format!("\"{}\"", json_esc(p)),
+                None => "null".into(),
+            };
+            let wat = match &a.wat {
+                Some(p) => format!("\"{}\"", json_esc(p)),
+                None => "null".into(),
+            };
             format!(
-                "{{ \"output\": \"{}\", \"shared\": {}, \"header\": {}, \"python_wrapper\": {}, \"verified\": {}, \"elided_fns\": {} }}",
+                "{{ \"output\": \"{}\", \"shared\": {}, \"wasm\": {}, \"header\": {}, \"python_wrapper\": {}, \"ts_wrapper\": {}, \"js_wrapper\": {}, \"wat\": {}, \"verified\": {}, \"elided_fns\": {} }}",
                 json_esc(&a.output),
                 a.shared,
+                a.wasm,
                 h,
                 py,
+                ts,
+                js,
+                wat,
                 a.verified,
                 a.elided_fns
             )
