@@ -671,6 +671,313 @@ pub fn run_z3(ob: &Obligation) -> Option<ProofStatus> {
     Some(parse_z3_output(&stdout, &rev_names))
 }
 
+// ---------------------------------------------------------------------------
+// IEEE-754 Float64 QF_FP Verification (`--fp-strict`)
+// ---------------------------------------------------------------------------
+
+fn term_fp_supported(t: &Term) -> bool {
+    match t {
+        Term::RealConst(f) => f.is_finite(),
+        Term::Var(_, Sort::Real) | Term::Var(_, Sort::Bool) | Term::BoolConst(_) => true,
+        Term::IntConst(_) | Term::Var(_, Sort::Int) | Term::ToReal(_) | Term::ToInt(_) => false,
+        Term::Neg(a) => term_fp_supported(a),
+        Term::Add(a, b) | Term::Sub(a, b) | Term::Mul(a, b) | Term::Div(a, b) => {
+            term_fp_supported(a) && term_fp_supported(b)
+        }
+        Term::Mod(_, _) => false,
+        Term::App(name, args, Sort::Real) => match (name.as_str(), args.len()) {
+            ("sqrt", 1) | ("abs_f64", 1) | ("fabs", 1) => term_fp_supported(&args[0]),
+            ("min_f64", 2) | ("max_f64", 2) => {
+                term_fp_supported(&args[0]) && term_fp_supported(&args[1])
+            }
+            _ => false,
+        },
+        Term::App(_, _, _) => false,
+        Term::Ite(c, th, el) => {
+            formula_fp_supported(c) && term_fp_supported(th) && term_fp_supported(el)
+        }
+    }
+}
+
+fn formula_fp_supported(f: &Formula) -> bool {
+    match f {
+        Formula::True | Formula::False | Formula::Var(_) => true,
+        Formula::Cmp(_, l, r) => term_fp_supported(l) && term_fp_supported(r),
+        Formula::Not(inner) => formula_fp_supported(inner),
+        Formula::And(fs) | Formula::Or(fs) => fs.iter().all(formula_fp_supported),
+        Formula::Implies(a, b) => formula_fp_supported(a) && formula_fp_supported(b),
+    }
+}
+
+fn collect_fp_ops_term(t: &Term, out: &mut Vec<Term>) {
+    match t {
+        Term::Add(a, b) | Term::Sub(a, b) | Term::Mul(a, b) | Term::Div(a, b) => {
+            collect_fp_ops_term(a, out);
+            collect_fp_ops_term(b, out);
+            out.push(t.clone());
+        }
+        Term::Neg(a) => collect_fp_ops_term(a, out),
+        Term::App(name, args, _) => {
+            for a in args {
+                collect_fp_ops_term(a, out);
+            }
+            if name == "sqrt" {
+                out.push(t.clone());
+            }
+        }
+        Term::Ite(c, th, el) => {
+            collect_fp_ops_formula(c, out);
+            collect_fp_ops_term(th, out);
+            collect_fp_ops_term(el, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_fp_ops_formula(f: &Formula, out: &mut Vec<Term>) {
+    match f {
+        Formula::Cmp(_, l, r) => {
+            collect_fp_ops_term(l, out);
+            collect_fp_ops_term(r, out);
+        }
+        Formula::Not(inner) => collect_fp_ops_formula(inner, out),
+        Formula::And(fs) | Formula::Or(fs) => {
+            for s in fs {
+                collect_fp_ops_formula(s, out);
+            }
+        }
+        Formula::Implies(a, b) => {
+            collect_fp_ops_formula(a, out);
+            collect_fp_ops_formula(b, out);
+        }
+        _ => {}
+    }
+}
+
+fn fmt_term_fp(t: &Term, names: &BTreeMap<String, String>) -> String {
+    match t {
+        Term::RealConst(f) => {
+            if *f < 0.0 {
+                format!("(fp.neg ((_ to_fp 11 53) RNE {}))", fmt_real_pos(f.abs()))
+            } else {
+                format!("((_ to_fp 11 53) RNE {})", fmt_real_pos(*f))
+            }
+        }
+        Term::BoolConst(b) => if *b { "true".into() } else { "false".into() },
+        Term::Var(n, _) => names.get(n).cloned().unwrap_or_else(|| sanitize_ident(n)),
+        Term::Neg(a) => format!("(fp.neg {})", fmt_term_fp(a, names)),
+        Term::Add(a, b) => format!("(fp.add RNE {} {})", fmt_term_fp(a, names), fmt_term_fp(b, names)),
+        Term::Sub(a, b) => format!("(fp.sub RNE {} {})", fmt_term_fp(a, names), fmt_term_fp(b, names)),
+        Term::Mul(a, b) => format!("(fp.mul RNE {} {})", fmt_term_fp(a, names), fmt_term_fp(b, names)),
+        Term::Div(a, b) => format!("(fp.div RNE {} {})", fmt_term_fp(a, names), fmt_term_fp(b, names)),
+        Term::App(name, args, _) => match name.as_str() {
+            "sqrt" => format!("(fp.sqrt RNE {})", fmt_term_fp(&args[0], names)),
+            "abs_f64" | "fabs" => format!("(fp.abs {})", fmt_term_fp(&args[0], names)),
+            "min_f64" => format!("(fp.min {} {})", fmt_term_fp(&args[0], names), fmt_term_fp(&args[1], names)),
+            "max_f64" => format!("(fp.max {} {})", fmt_term_fp(&args[0], names), fmt_term_fp(&args[1], names)),
+            _ => "((_ to_fp 11 53) RNE 0.0)".into(),
+        },
+        Term::Ite(c, th, el) => format!(
+            "(ite {} {} {})",
+            fmt_formula_fp(c, names),
+            fmt_term_fp(th, names),
+            fmt_term_fp(el, names)
+        ),
+        _ => "((_ to_fp 11 53) RNE 0.0)".into(),
+    }
+}
+
+fn fmt_formula_fp(f: &Formula, names: &BTreeMap<String, String>) -> String {
+    match f {
+        Formula::True => "true".into(),
+        Formula::False => "false".into(),
+        Formula::Var(n) => names.get(n).cloned().unwrap_or_else(|| sanitize_ident(n)),
+        Formula::Cmp(op, l, r) => {
+            if l.sort() == Sort::Bool || r.sort() == Sort::Bool {
+                let ls = fmt_term_fp(l, names);
+                let rs = fmt_term_fp(r, names);
+                return match op {
+                    CmpOp::Eq => format!("(= {} {})", ls, rs),
+                    CmpOp::Ne => format!("(distinct {} {})", ls, rs),
+                    _ => format!("(= {} {})", ls, rs),
+                };
+            }
+            let ls = fmt_term_fp(l, names);
+            let rs = fmt_term_fp(r, names);
+            match op {
+                CmpOp::Eq => format!("(fp.eq {} {})", ls, rs),
+                CmpOp::Ne => format!("(not (fp.eq {} {}))", ls, rs),
+                CmpOp::Lt => format!("(fp.lt {} {})", ls, rs),
+                CmpOp::Le => format!("(fp.leq {} {})", ls, rs),
+                CmpOp::Gt => format!("(fp.gt {} {})", ls, rs),
+                CmpOp::Ge => format!("(fp.geq {} {})", ls, rs),
+            }
+        }
+        Formula::Not(inner) => format!("(not {})", fmt_formula_fp(inner, names)),
+        Formula::And(fs) => {
+            if fs.is_empty() {
+                "true".into()
+            } else {
+                let ps: Vec<String> = fs.iter().map(|x| fmt_formula_fp(x, names)).collect();
+                format!("(and {})", ps.join(" "))
+            }
+        }
+        Formula::Or(fs) => {
+            if fs.is_empty() {
+                "false".into()
+            } else {
+                let ps: Vec<String> = fs.iter().map(|x| fmt_formula_fp(x, names)).collect();
+                format!("(or {})", ps.join(" "))
+            }
+        }
+        Formula::Implies(a, b) => format!("(=> {} {})", fmt_formula_fp(a, names), fmt_formula_fp(b, names)),
+    }
+}
+
+/// Emits an IEEE-754 `Float64` `QF_FP` SMT-LIB2 script for `--fp-strict` verification.
+/// Returns `None` if the obligation has no `Real` terms, mixes `Int` terms, or calls
+/// transcendental functions (`exp`, `log`, `sin`, `cos`, `tan`, `tanh`, `pow`).
+pub fn emit_smtlib2_fp(ob: &Obligation) -> Option<(String, BTreeMap<String, String>)> {
+    let (decls, _logic) = collect_decls_and_logic(ob);
+    let has_real = decls.values().any(|s| *s == Sort::Real);
+    let has_int = decls.values().any(|s| *s == Sort::Int);
+    if !has_real || has_int {
+        return None;
+    }
+    for f in ob.assumptions.iter().chain(std::iter::once(&ob.goal)) {
+        if !formula_fp_supported(f) {
+            return None;
+        }
+    }
+
+    let mut name_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut rev_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for orig in decls.keys() {
+        let base = sanitize_ident(orig);
+        let mut sym = base.clone();
+        let mut k = 1usize;
+        while used.contains(&sym) {
+            sym = format!("{}_{}", base, k);
+            k += 1;
+        }
+        used.insert(sym.clone());
+        name_map.insert(orig.clone(), sym.clone());
+        rev_map.insert(sym, orig.clone());
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("; Kolvyr v0.6 QF_FP IEEE-754 VC: {} ({})\n", ob.id, ob.description));
+    out.push_str("(set-logic QF_FP)\n");
+    out.push_str("(set-option :produce-models true)\n");
+
+    let mut fp_vars: Vec<String> = Vec::new();
+    for (orig, sort) in &decls {
+        let sym = &name_map[orig];
+        match sort {
+            Sort::Real => {
+                out.push_str(&format!("(declare-const {} Float64)\n", sym));
+                fp_vars.push(sym.clone());
+            }
+            Sort::Bool => out.push_str(&format!("(declare-const {} Bool)\n", sym)),
+            Sort::Int => return None,
+        }
+    }
+
+    // Identify derived/output variables defined by `var == <compound_expr>` so we do NOT
+    // erroneously assume outputs are finite (otherwise overflow-to-Inf cannot be caught!).
+    let mut derived_vars: BTreeSet<String> = BTreeSet::new();
+    for a in &ob.assumptions {
+        if let Formula::Cmp(CmpOp::Eq, l, r) = a {
+            if let Term::Var(n, Sort::Real) = l.as_ref() {
+                if !matches!(r.as_ref(), Term::Var(_, _) | Term::RealConst(_)) || n == "r" || n == "out" || n == "_ret" {
+                    derived_vars.insert(name_map[n].clone());
+                }
+            }
+            if let Term::Var(n, Sort::Real) = r.as_ref() {
+                if !matches!(l.as_ref(), Term::Var(_, _) | Term::RealConst(_)) || n == "r" || n == "out" || n == "_ret" {
+                    derived_vars.insert(name_map[n].clone());
+                }
+            }
+        }
+    }
+
+    // Match Kolvyr's FFI `isfinite` boundary guards on input Float64 variables only.
+    for v in &fp_vars {
+        if !derived_vars.contains(v) {
+            out.push_str(&format!("(assert (not (fp.isNaN {})))\n", v));
+            out.push_str(&format!("(assert (not (fp.isInfinite {})))\n", v));
+        }
+    }
+
+    // Emit assumptions; use structural `=` for derived variable definitions so Z3 substitutes directly.
+    let mut goal_ops: Vec<Term> = Vec::new();
+    collect_fp_ops_formula(&ob.goal, &mut goal_ops);
+    for a in &ob.assumptions {
+        if let Formula::Cmp(CmpOp::Eq, l, r) = a {
+            let l_is_derived = matches!(l.as_ref(), Term::Var(n, Sort::Real) if derived_vars.contains(&name_map[n]));
+            let r_is_derived = matches!(r.as_ref(), Term::Var(n, Sort::Real) if derived_vars.contains(&name_map[n]));
+            if l_is_derived || r_is_derived {
+                out.push_str(&format!("(assert (= {} {}))\n", fmt_term_fp(l, &name_map), fmt_term_fp(r, &name_map)));
+                continue;
+            }
+        }
+        out.push_str(&format!("(assert {})\n", fmt_formula_fp(a, &name_map)));
+    }
+
+    let mut goal_conj: Vec<String> = Vec::new();
+    let mut seen_fp: BTreeSet<String> = BTreeSet::new();
+    for dv in &derived_vars {
+        if seen_fp.insert(dv.clone()) {
+            goal_conj.push(format!("(not (fp.isNaN {}))", dv));
+            goal_conj.push(format!("(not (fp.isInfinite {}))", dv));
+        }
+    }
+    for op in &goal_ops {
+        let s = fmt_term_fp(op, &name_map);
+        if seen_fp.insert(s.clone()) {
+            goal_conj.push(format!("(not (fp.isNaN {}))", s));
+            goal_conj.push(format!("(not (fp.isInfinite {}))", s));
+        }
+    }
+    goal_conj.push(fmt_formula_fp(&ob.goal, &name_map));
+    let full_goal = if goal_conj.len() == 1 {
+        goal_conj.pop().unwrap()
+    } else {
+        format!("(and {})", goal_conj.join(" "))
+    };
+    out.push_str(&format!("(assert (not {}))\n", full_goal));
+    out.push_str("(check-sat)\n");
+    out.push_str("(get-model)\n");
+
+    Some((out, rev_map))
+}
+
+pub fn run_z3_fp(ob: &Obligation) -> Option<ProofStatus> {
+    let z3 = find_z3()?;
+    let (script, rev_names) = emit_smtlib2_fp(ob)?;
+    let mut child = Command::new(z3)
+        .args(["-smt2", "-T:15", "-in"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let out = child.wait_with_output().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed = parse_z3_output(&stdout, &rev_names);
+    match parsed {
+        ProofStatus::Proved { .. } => Some(ProofStatus::Proved { engine: "z3-qf_fp" }),
+        ProofStatus::Disproved { counterexample, .. } => {
+            Some(ProofStatus::Disproved { engine: "z3-qf_fp", counterexample })
+        }
+        ProofStatus::Unknown { .. } => None,
+    }
+}
+
 /// Parses `z3 -smt2 -in` stdout (`unsat` -> Proved, `sat` + `(get-model)` -> Disproved with model).
 pub fn parse_z3_output(stdout: &str, rev_names: &BTreeMap<String, String>) -> ProofStatus {
     let first = stdout
@@ -803,10 +1110,49 @@ fn parse_smt_model(stdout: &str, rev_names: &BTreeMap<String, String>) -> BTreeM
     map
 }
 
+fn parse_bv_atom(s: &str) -> Option<u64> {
+    if let Some(bin) = s.strip_prefix("#b") {
+        u64::from_str_radix(bin, 2).ok()
+    } else if let Some(hex) = s.strip_prefix("#x") {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        None
+    }
+}
+
 fn format_sexpr_val(sx: &SExpr) -> String {
     match sx {
         SExpr::Atom(a) => a.clone(),
         SExpr::List(parts) => match parts.as_slice() {
+            [SExpr::Atom(kw), SExpr::Atom(s), SExpr::Atom(e), SExpr::Atom(m)] if kw == "fp" => {
+                if let (Some(sb), Some(eb), Some(mb)) = (parse_bv_atom(s), parse_bv_atom(e), parse_bv_atom(m)) {
+                    let bits = ((sb & 1) << 63) | ((eb & 0x7FF) << 52) | (mb & 0xF_FFFF_FFFF_FFFF);
+                    let f = f64::from_bits(bits);
+                    if f.is_nan() {
+                        return "NaN".into();
+                    }
+                    if f.is_infinite() {
+                        return if f.is_sign_positive() { "+Inf".into() } else { "-Inf".into() };
+                    }
+                    if f.abs() >= 1e6 || (f != 0.0 && f.abs() < 1e-4) {
+                        return format!("{:.4e}", f);
+                    }
+                    return format!("{}", f);
+                }
+                format!("(fp {} {} {})", s, e, m)
+            }
+            [SExpr::Atom(us), SExpr::Atom(kind), SExpr::Atom(ew), SExpr::Atom(sw)]
+                if us == "_" && ew == "11" && sw == "53" =>
+            {
+                match kind.as_str() {
+                    "+zero" => "0.0".into(),
+                    "-zero" => "-0.0".into(),
+                    "+oo" => "+Inf".into(),
+                    "-oo" => "-Inf".into(),
+                    "NaN" => "NaN".into(),
+                    _ => format!("(_ {} {} {})", kind, ew, sw),
+                }
+            }
             [SExpr::Atom(op), arg] if op == "-" => {
                 let inner = format_sexpr_val(arg);
                 if let Some(rest) = inner.strip_prefix('-') {

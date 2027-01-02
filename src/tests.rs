@@ -1,4 +1,4 @@
-use crate::{agent_json, cert, codegen, cuda_gen, ffi_gen, loader, mcp, mono, parser, sema, smt, soa_opt, spec, toolchain, verify, wasm_gen};
+use crate::{agent_json, cert, cloud, codegen, cuda_gen, ffi_gen, loader, lock, mcp, mono, parser, sema, smt, soa_opt, spec, toolchain, verify, wasm_gen};
 use std::fs;
 use std::process::Command;
 
@@ -1511,7 +1511,7 @@ export pure fn step(mut tbl: Table<Item>, dt: f64)
         &vr,
         &caps,
         &soa,
-        &cert::CertOptions { strict: true, policy, binary_sha256: None },
+        &cert::CertOptions { strict: true, fp_strict: false, policy, binary_sha256: None },
     );
     assert!(j.contains("\"schema\": \"kolvyr.proof.cert.v1\""));
     assert!(j.contains("\"status\": \"certified\""));
@@ -1826,7 +1826,7 @@ fn explain_emits_5_line_receipt_and_markdown_pr_badge() {
     let soa = soa_opt::optimize_and_plan(&mut prog, &env);
     let caps = sema::analyze_capabilities(&prog, &env);
     let vr = verify::verify_program(&prog, &env, true);
-    let exp = spec::explain_program("demo2.kvr", &src, &prog, &env, &vr, &caps, &soa, true, &pol);
+    let exp = spec::explain_program("demo2.kvr", &src, &prog, &env, &vr, &caps, &soa, true, false, &pol);
 
     let receipt = spec::render_explain_receipt(&exp);
     let lines: Vec<&str> = receipt.trim_end().lines().collect();
@@ -1860,7 +1860,7 @@ fn explain_emits_5_line_receipt_and_markdown_pr_badge() {
         &vr,
         &caps,
         &soa,
-        &cert::CertOptions { strict: true, policy: pol, binary_sha256: None },
+        &cert::CertOptions { strict: true, fp_strict: false, policy: pol, binary_sha256: None },
     );
     let from_cert = spec::explain_cert_json(&cert_json).unwrap();
     assert!(from_cert.certified);
@@ -2017,4 +2017,250 @@ fn mcp_v05_spec_explain_and_build_wasm_tools() {
     assert!(dir.join("wmod.wat").exists());
     assert!(dir.join("wmod.proof.json").exists());
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Kolvyr v0.6.0 — Upgrade 4 (Proof-Lock PR Gate) & Upgrade 5 (Cloud API + QF_FP)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fp_strict_ieee754_catches_overflow_and_proves_bounded_add() {
+    if !smt::z3_available() {
+        return;
+    }
+    // 1. x > 0 => x * x > 0 overflows Float64 to +Inf -> DISPROVED by z3-qf_fp!
+    let overflow_src = r#"
+export pure fn sq_pos(x: f64) -> f64
+    requires { x > 0.0 }
+    ensures { r => r > 0.0 }
+{
+    return x * x
+}
+"#;
+    let mut prog = parser::parse(overflow_src).unwrap();
+    let env = sema::check(&mut prog).unwrap();
+    let vr = verify::verify_program_with_opts(
+        &prog,
+        &env,
+        verify::VerifyOptions { strict: true, fp_strict: true },
+    );
+    assert!(vr.disproved > 0, "expected z3-qf_fp to catch Float64 overflow");
+    let used_fp = vr.functions.iter().flat_map(|f| &f.obligations).any(|o| {
+        matches!(&o.status, smt::ProofStatus::Disproved { engine, .. } if *engine == "z3-qf_fp")
+    });
+    assert!(used_fp, "expected engine == z3-qf_fp, got: {:?}", vr.diagnostics);
+
+    // 2. Bounded addition: 1 <= x, y <= 100 => x + y >= 2 -> PROVED by z3-qf_fp!
+    let safe_src = r#"
+export pure fn bounded_add(x: f64, y: f64) -> f64
+    requires { x >= 1.0 }
+    requires { x <= 100.0 }
+    requires { y >= 1.0 }
+    requires { y <= 100.0 }
+    ensures { r => r >= 2.0 }
+{
+    return x + y
+}
+"#;
+    let mut sprog = parser::parse(safe_src).unwrap();
+    let senv = sema::check(&mut sprog).unwrap();
+    let svr = verify::verify_program_with_opts(
+        &sprog,
+        &senv,
+        verify::VerifyOptions { strict: true, fp_strict: true },
+    );
+    assert_eq!(svr.disproved, 0, "diags: {:?}", svr.diagnostics);
+    assert_eq!(svr.unknown, 0, "diags: {:?}", svr.diagnostics);
+    let proved_fp = svr.functions.iter().flat_map(|f| &f.obligations).any(|o| {
+        matches!(&o.status, smt::ProofStatus::Proved { engine } if *engine == "z3-qf_fp")
+    });
+    assert!(proved_fp, "expected z3-qf_fp proof for bounded_add");
+}
+
+#[test]
+fn lock_allows_safe_refactor_and_blocks_contract_or_capability_regressions() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let orig = r#"
+export pure fn safe_div(a: f64, b: f64) -> f64
+    requires { b != 0.0 }
+    ensures { r => r == a / b }
+{
+    return a / b
+}
+"#;
+    let pol = lock::LockPolicy {
+        strict: true,
+        fp_strict: false,
+        require_pure: true,
+        deny_effects: BTreeSet::from(["Net".to_string()]),
+    };
+    let lf = lock::generate_lock_from_sources(&[("math.kvr".into(), orig.into())], &pol).unwrap();
+    let lock_json = lock::render_lock_json(&lf);
+    let parsed = lock::parse_lock_json(&lock_json).unwrap();
+    assert_eq!(parsed.lock_sha256, lf.lock_sha256);
+
+    // 1. Safe body refactor (same contracts & capability, re-proves cleanly)
+    let refactored = r#"
+export pure fn safe_div(a: f64, b: f64) -> f64
+    requires { b != 0.0 }
+    ensures { r => r == a / b }
+{
+    let num: f64 = a
+    return num / b
+}
+"#;
+    let mut m1 = BTreeMap::new();
+    m1.insert("math.kvr".into(), refactored.into());
+    let r1 = lock::check_against_lock_sources(&parsed, &m1);
+    assert!(r1.ok, "safe refactor must pass: {:?}", r1.regressions);
+    assert_eq!(r1.refactored_proved_files, vec!["math.kvr".to_string()]);
+
+    // 2. Deleted ensures clause -> ENSURES_REMOVED
+    let dropped_ens = r#"
+export pure fn safe_div(a: f64, b: f64) -> f64
+    requires { b != 0.0 }
+{
+    return a / b
+}
+"#;
+    let mut m2 = BTreeMap::new();
+    m2.insert("math.kvr".into(), dropped_ens.into());
+    let r2 = lock::check_against_lock_sources(&parsed, &m2);
+    assert!(!r2.ok);
+    assert!(r2.regressions.iter().any(|x| x.kind == "ENSURES_REMOVED"), "{:?}", r2.regressions);
+
+    // 3. Added Net capability -> VERIFICATION_FAILED / CAPABILITY_ESCALATION
+    let leak = r#"
+service Net { fn post() -> bool }
+export fn safe_div(a: f64, b: f64) -> f64
+    needs { Net }
+    requires { b != 0.0 }
+{
+    let _ = Net.post()
+    return a / b
+}
+"#;
+    let mut m3 = BTreeMap::new();
+    m3.insert("math.kvr".into(), leak.into());
+    let r3 = lock::check_against_lock_sources(&parsed, &m3);
+    assert!(!r3.ok);
+
+    // 4. Deleted function -> FUNCTION_REMOVED
+    let mut m4 = BTreeMap::new();
+    m4.insert("math.kvr".into(), "export pure fn other() -> i64 { return 1 }\n".into());
+    let r4 = lock::check_against_lock_sources(&parsed, &m4);
+    assert!(!r4.ok);
+    assert!(r4.regressions.iter().any(|x| x.kind == "FUNCTION_REMOVED"), "{:?}", r4.regressions);
+}
+
+#[test]
+fn cloud_base64_round_trip() {
+    let sample: Vec<u8> = (0u8..=255u8).cycle().take(523).collect();
+    for data in [vec![], vec![0], vec![1, 2], vec![1, 2, 3], sample] {
+        let enc = cloud::base64_encode(&data);
+        let dec = cloud::base64_decode(&enc).unwrap();
+        assert_eq!(dec, data);
+    }
+}
+
+#[test]
+fn cloud_serve_api_verify_certify_spec_explain_and_wasm_end_to_end() {
+    let (addr, stop) = cloud::spawn_server("127.0.0.1:0").expect("cloud server should bind");
+    let base = format!("http://{}", addr);
+
+    // GET /health via raw TcpStream
+    let mut st = std::net::TcpStream::connect(addr).unwrap();
+    use std::io::{Read, Write};
+    st.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+    let mut hresp = String::new();
+    st.read_to_string(&mut hresp).unwrap();
+    assert!(hresp.contains("\"service\":\"kolvyr-cloud\""), "{}", hresp);
+
+    // POST /v1/verify
+    let (vs, vb) = cloud::cloud_post_json(
+        &base,
+        "/v1/verify",
+        r#"{"code":"export pure fn safe_div(a: f64, b: f64) -> f64 requires { b != 0.0 } { return a / b }","strict":true,"require_pure":true}"#,
+    )
+    .unwrap();
+    assert_eq!(vs, 200, "{}", vb);
+    assert!(vb.contains("\"ok\": true"), "{}", vb);
+
+    // POST /v1/certify
+    let (cs, cb) = cloud::cloud_post_json(
+        &base,
+        "/v1/certify",
+        r#"{"code":"export pure fn sq(x: f64) -> f64 ensures { r => r >= 0.0 } { return x * x }","strict":true,"require_pure":true}"#,
+    )
+    .unwrap();
+    assert_eq!(cs, 200, "{}", cb);
+    assert!(cb.contains("kolvyr.proof.cert.v1"), "{}", cb);
+
+    // POST /v1/spec
+    let (ss, sb) = cloud::cloud_post_json(
+        &base,
+        "/v1/spec",
+        r#"{"code":"export pure fn safe_div(a: f64, b: f64) -> f64 { return a / b }","rules":["no network"]}"#,
+    )
+    .unwrap();
+    assert_eq!(ss, 200, "{}", sb);
+    assert!(sb.contains("verified_after_patch"), "{}", sb);
+
+    // POST /v1/explain
+    let (es, eb) = cloud::cloud_post_json(
+        &base,
+        "/v1/explain",
+        r#"{"code":"export pure fn sq(x: f64) -> f64 ensures { r => r >= 0.0 } { return x * x }","strict":true}"#,
+    )
+    .unwrap();
+    assert_eq!(es, 200, "{}", eb);
+    assert!(eb.contains("receipt_lines"), "{}", eb);
+
+    // POST /v1/compile/wasm
+    let (ws, wb) = cloud::cloud_post_json(
+        &base,
+        "/v1/compile/wasm",
+        r#"{"name":"cwasm","code":"export pure fn safe_div(a: f64, b: f64) -> f64 requires { b != 0.0 } { return a / b }","strict":true,"require_pure":true,"emit_ts":true,"emit_wat":true}"#,
+    )
+    .unwrap();
+    assert_eq!(ws, 200, "{}", wb);
+    let parsed = mcp::parse_json(&wb).unwrap();
+    let b64 = parsed.get("wasm_base64").and_then(|v| v.as_str()).unwrap();
+    let bytes = cloud::base64_decode(b64).unwrap();
+    assert!(bytes.starts_with(b"\0asm\x01\0\0\0"));
+    assert!(wb.contains("export interface KolvyrWasmModule"));
+    assert!(wb.contains("kolvyr.proof.cert.v1"));
+    assert_eq!(parsed.get("receipt_lines").and_then(|v| v.as_arr()).unwrap().len(), 5);
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[test]
+fn mcp_v06_lock_and_fp_strict_tools() {
+    let list = mcp::handle_json_rpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
+    for tool in [
+        "kolvyr_verify",
+        "kolvyr_certify",
+        "kolvyr_inspect",
+        "kolvyr_emit_cuda",
+        "kolvyr_build_shared",
+        "kolvyr_spec",
+        "kolvyr_explain",
+        "kolvyr_build_wasm",
+        "kolvyr_lock",
+    ] {
+        assert!(list.contains(tool), "missing MCP tool `{}`", tool);
+    }
+
+    let gen_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kolvyr_lock","arguments":{"action":"generate","require_pure":true,"files":[{"path":"k.kvr","code":"export pure fn safe_div(a: f64, b: f64) -> f64 requires { b != 0.0 } ensures { r => r == a / b } { return a / b }"}]}}}"#;
+    let gen_res = mcp::handle_json_rpc_line(gen_req).unwrap();
+    assert!(gen_res.contains("\"isError\":false"), "{}", gen_res);
+    assert!(gen_res.contains("kolvyr.lock.v1"), "{}", gen_res);
+
+    if smt::z3_available() {
+        let fp_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"kolvyr_verify","arguments":{"strict":true,"fp_strict":true,"code":"export pure fn sq_pos(x: f64) -> f64 requires { x > 0.0 } ensures { r => r > 0.0 } { return x * x }"}}}"#;
+        let fp_res = mcp::handle_json_rpc_line(fp_req).unwrap();
+        assert!(fp_res.contains("\"isError\":true"), "{}", fp_res);
+        assert!(fp_res.contains("z3-qf_fp"), "{}", fp_res);
+    }
 }

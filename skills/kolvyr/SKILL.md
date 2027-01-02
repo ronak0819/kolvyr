@@ -11,7 +11,7 @@ description: >-
   (`requires`/`ensures`/`invariant`/`old`/`forall`).
 ---
 
-# Kolvyr Programming Language (v0.5.0)
+# Kolvyr Programming Language (v0.6.0)
 
 **Kolvyr** (`.kvr`) is a standalone, native-compiled, zero-GC data-oriented programming language built in pure Rust (zero external crate dependencies). It combines:
 
@@ -37,18 +37,20 @@ description: >-
 |---|---|
 | `kolvyr new <dir>` | Scaffold a starter `main.kvr` project |
 | `kolvyr check <file.kvr> [--deny-effect S] [--require-pure] [--json]` | Type, module, generic, effect (`E0401`/`E0405`), capability policy (`E0406`), ownership (`E0301`), and FFI (`E0901`) check |
-| `kolvyr verify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [--json]` | Prove contracts, bounds, div-by-zero, math domains & loop invariants (`E0801`–`E0804`) with `capabilities` and `repair_hint` JSON |
-| `kolvyr certify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]` | Emit SHA-256 verifiable `kolvyr.proof.cert.v1` proof certificate |
+| `kolvyr verify <file.kvr> [--strict] [--fp-strict] [--cloud URL] [--deny-effect S] [--require-pure] [--json]` | Prove contracts, bounds, div-by-zero, math domains & loop invariants (`E0801`–`E0804`) |
+| `kolvyr certify <file.kvr> [--strict] [--fp-strict] [--cloud URL] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]` | Emit SHA-256 verifiable `kolvyr.proof.cert.v1` proof certificate |
 | `kolvyr spec <file.kvr> [--rule "..."] [--apply] [-o out.kvr] [--json]` | Synthesize contracts/invariants from code & plain-English rules and re-verify |
-| `kolvyr explain <file.kvr\|proof.json> [--strict] [--deny-effect S] [--require-pure] [--markdown] [--json]` | Emit 5-line Proof Receipt or Shields.io Markdown PR verification badge |
+| `kolvyr explain <file.kvr\|proof.json> [--strict] [--fp-strict] [--deny-effect S] [--require-pure] [--markdown] [--json]` | Emit 5-line Proof Receipt or Shields.io Markdown PR verification badge |
+| `kolvyr lock <paths...> [--lockfile kolvyr.lock.json] [--check] [--fp-strict] [--deny-effect S] [--require-pure] [--markdown] [--json]` | Generate or verify AI regression proof-lock manifest (`kolvyr.lock.v1`) |
+| `kolvyr serve [--host 127.0.0.1] [--port 8080]` | Start zero-dependency Cloud Compile & Proof API HTTP/1.1 server |
 | `kolvyr inspect <file.kvr>` | Print SoA layouts, hot/cold columns, bandwidth saved vs. AoS, SIMD & fusion report |
 | `kolvyr emit-c <file.kvr> [--verified-elide-checks]` | Emit generated C11 / AVX2 / BLAS / OpenMP source |
 | `kolvyr emit-cuda <file.kvr> [-o out.cu]` | Emit standalone CUDA/cuBLAS `.cu` kernels (hot-column-only PCIe transfers + `cublasDgemm`) |
-| `kolvyr build <file.kvr> [-o out] [flags]` | Build native binary, shared library, or WebAssembly module (`--release`, `--vec-report`, `--cuda`, `--verified-elide-checks`, `--shared`, `--wasm`, `--emit-ts`, `--emit-wat`, `--verified`, `--emit-python`, `--deny-effect S`, `--require-pure`, `--json`) |
+| `kolvyr build <file.kvr> [-o out] [flags]` | Build native binary, shared library, or WebAssembly module (`--release`, `--vec-report`, `--cuda`, `--verified-elide-checks`, `--shared`, `--wasm`, `--emit-ts`, `--emit-wat`, `--verified`, `--fp-strict`, `--cloud URL`, `--emit-python`, `--deny-effect S`, `--require-pure`, `--json`) |
 | `kolvyr run <file.kvr> [--release] [--verified-elide-checks]` | Compile and run a `.kvr` program |
 | `kolvyr test <file.kvr>` | Compile and run all `test "..."` blocks |
 | `kolvyr bench <file.kvr> [--verified-elide-checks]` | Compile with `--release` and execute benchmark |
-| `kolvyr mcp` | Start zero-dependency MCP JSON-RPC 2.0 stdio server (8 tools incl. `spec`, `explain`, `build_wasm`) |
+| `kolvyr mcp` | Start zero-dependency MCP JSON-RPC 2.0 stdio server (9 tools incl. `spec`, `explain`, `build_wasm`, `lock`) |
 
 ## Zero-Syntax Python & MCP Quick Start
 
@@ -171,7 +173,7 @@ description: >-
 
 ## Verification Trust Boundaries
 
-- **Floating-point model:** `f64`/`f32` proofs use **Real arithmetic** (`QF_LIRA`/`QF_NIRA`) with domain axioms (`abs_f64 >= 0`, `exp(x) > 0`, `x <= 0 => exp(x) <= 1`, `sqrt(x) >= 0`, `min_f64`/`max_f64`/`clamp_f64`). IEEE-754 rounding, subnormals, overflow-to-`Inf`, and NaN bit-patterns are not bit-blasted with `QF_FP`.
+- **Floating-point model:** By default, `f64`/`f32` proofs use **Real arithmetic** (`QF_LIRA`/`QF_NIRA`) with domain axioms (`abs_f64 >= 0`, `exp(x) > 0`, `x <= 0 => exp(x) <= 1`, `sqrt(x) >= 0`, `min_f64`/`max_f64`/`clamp_f64`). Pass `--fp-strict` to bit-blast eligible `f64` obligations via Z3 IEEE-754 `QF_FP` (`RNE`, finite inputs, overflow-to-`Inf` and `NaN` checked); transcendental functions (`exp`/`log`/`sin`/`cos`/`tan`/`tanh`/`pow`) fall back to Real arithmetic (`QF_NIRA`).
 - **Integer overflow:** Checked via interval-triggered `Int` arithmetic obligations for concrete or near-limit bounds.
 - **FFI trust boundary:** Verified inner loops elide redundant checks. Scalar `requires` clauses (and `math.isfinite` for referenced float params) are re-checked at Python/C FFI entrypoints; `forall` invariants over raw caller-supplied column pointers remain caller obligations.
 - **Codegen & CUDA:** Proofs operate on the Kolvyr IR/AST and trust GCC C11 codegen. `kolvyr emit-cuda` output is verified structurally (hot-column-only PCIe transfers, `cublasDgemm`).

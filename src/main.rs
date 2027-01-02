@@ -1,11 +1,13 @@
 mod agent_json;
 mod ast;
 mod cert;
+mod cloud;
 mod codegen;
 mod cuda_gen;
 mod ffi_gen;
 mod lexer;
 mod loader;
+mod lock;
 mod mcp;
 mod mono;
 mod parser;
@@ -40,6 +42,8 @@ fn main() {
         "certify" => cmd_certify(&args[2..]),
         "spec" => cmd_spec(&args[2..]),
         "explain" => cmd_explain(&args[2..]),
+        "lock" => cmd_lock(&args[2..]),
+        "serve" => cmd_serve(&args[2..]),
         "inspect" => cmd_inspect(&args[2..]),
         "emit-c" => cmd_emit_c(&args[2..]),
         "emit-cuda" => cmd_emit_cuda(&args[2..]),
@@ -53,7 +57,7 @@ fn main() {
             Ok(())
         }
         "-V" | "--version" => {
-            println!("kolvyr 0.5.0 (Spec Synthesizer + 5-Line Proof Receipt + WebAssembly/TS + MCP Server + Python @kolvyr.shield + Verified Contracts + SMT/Z3 + Capability Sandboxing + Python FFI + SoA + AVX2 + BLAS + CUDA/cuBLAS)");
+            println!("kolvyr 0.6.0 (Proof-Lock PR Gate + Cloud API + IEEE-754 QF_FP + Spec Synthesizer + 5-Line Proof Receipt + WebAssembly/TS + MCP Server + Python @kolvyr.shield)");
             Ok(())
         }
         other => Err(format!("unknown command `{}`. Run `kolvyr --help` for usage.", other)),
@@ -67,7 +71,7 @@ fn main() {
 
 fn print_usage() {
     println!(
-        r#"Kolvyr 0.5.0 — Verified, Sandboxed AVX2/OpenMP/CUDA/Wasm Shield for AI Agents & Vibe Coders
+        r#"Kolvyr 0.6.0 — Verified, Sandboxed AVX2/OpenMP/CUDA/Wasm Shield for AI Agents & Vibe Coders
 
 USAGE:
     kolvyr <COMMAND> [OPTIONS]
@@ -76,29 +80,33 @@ COMMANDS:
     new <dir>                          Create a new Kolvyr starter project
     check <file.kvr> [--deny-effect S] [--require-pure] [--json]
                                        Type, effect, capability-policy, ownership & contract check
-    verify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [--json]
-                                       Prove contracts, bounds, div-by-zero & math domains
-    certify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]
+    verify <file.kvr> [--strict] [--fp-strict] [--cloud URL] [--deny-effect S] [--require-pure] [--json]
+                                       Prove contracts, bounds, div-by-zero & math domains (optional QF_FP)
+    certify <file.kvr> [--strict] [--fp-strict] [--cloud URL] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]
                                        Emit SHA-256 verifiable proof certificate (*.proof.json)
     spec <file.kvr> [--rule "..."] [--apply] [-o out.kvr] [--json]
                                        Synthesize contracts/invariants from code & plain-English rules
-    explain <file.kvr|proof.json> [--strict] [--deny-effect S] [--require-pure] [--markdown] [--json]
+    explain <file.kvr|proof.json> [--strict] [--fp-strict] [--deny-effect S] [--require-pure] [--markdown] [--json]
                                        Emit 5-line Proof Receipt or GitHub PR verification badge
+    lock <paths...> [--lockfile kolvyr.lock.json] [--check] [--fp-strict] [--deny-effect S] [--require-pure] [--markdown] [--json]
+                                       Generate or check AI regression proof-lock manifest (PR Gate)
+    serve [--host 127.0.0.1] [--port 8080]
+                                       Start zero-dependency HTTP/1.1 Cloud Compile & Proof API server
     inspect <file.kvr>                 Show SoA layouts, hot-column pruning & sweep fusion
     emit-c <file.kvr> [--verified-elide-checks]
                                        Print generated C11/SIMD/BLAS/OpenMP source
     emit-cuda <file.kvr> [-o out.cu]   Generate standalone CUDA/cuBLAS (.cu) kernels
     build <file.kvr> [-o out] [flags]  Compile binary, shared library, or WebAssembly module:
                                        --release, --vec-report, --cuda, --verified-elide-checks,
-                                       --shared, --verified, --emit-python,
-                                       --wasm, --emit-ts, --emit-wat,
+                                       --shared, --verified, --fp-strict, --emit-python,
+                                       --wasm, --emit-ts, --emit-wat, --cloud URL,
                                        --deny-effect S, --require-pure, --json
     run <file.kvr> [--release] [--verified-elide-checks]
                                        Compile and run a Kolvyr program
     test <file.kvr>                    Compile and run all `test "..."` blocks
     bench <file.kvr> [--verified-elide-checks]
                                        Compile with --release and execute benchmark
-    mcp                                Start zero-dependency MCP JSON-RPC 2.0 stdio server"#
+    mcp                                Start zero-dependency MCP JSON-RPC 2.0 stdio server (9 tools)"#
     );
 }
 
@@ -243,14 +251,21 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
 fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut file: Option<String> = None;
     let mut strict = false;
+    let mut fp_strict = false;
     let mut json = false;
+    let mut cloud_url: Option<String> = None;
     let mut policy = sema::CapabilityPolicy::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--strict" => strict = true,
+            "--fp-strict" => fp_strict = true,
             "--json" => json = true,
             "--require-pure" => policy.require_pure = true,
+            "--cloud" => {
+                i += 1;
+                cloud_url = Some(args.get(i).ok_or("missing URL after `--cloud`")?.clone());
+            }
             "--deny-effect" => {
                 i += 1;
                 let svc = args.get(i).ok_or("missing service name after `--deny-effect`")?;
@@ -261,7 +276,19 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let file = file.ok_or("usage: kolvyr verify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [--json]")?;
+    let file = file.ok_or("usage: kolvyr verify <file.kvr> [--strict] [--fp-strict] [--cloud URL] [--deny-effect S] [--require-pure] [--json]")?;
+    if let Some(url) = cloud_url {
+        let source = fs::read_to_string(&file).map_err(|e| format!("failed to read `{}`: {}", file, e))?;
+        let denied: Vec<String> = policy.deny_effects.iter().map(|s| format!("\"{}\"", agent_json::json_esc(s))).collect();
+        let payload = format!(
+            "{{\"code\":\"{}\",\"strict\":{},\"fp_strict\":{},\"require_pure\":{},\"deny_effects\":[{}]}}",
+            agent_json::json_esc(&source), strict, fp_strict, policy.require_pure, denied.join(",")
+        );
+        let (status, resp) = cloud::cloud_post_json(&url, "/v1/verify", &payload)?;
+        print!("{}", resp);
+        if status >= 400 { process::exit(1); }
+        return Ok(());
+    }
     let (mut program, source) = loader::load_program(Path::new(&file))?;
     mono::monomorphize(&mut program);
     let env = match sema::check_with_policy(&mut program, &policy) {
@@ -277,7 +304,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     };
     let _ = soa_opt::optimize_and_plan(&mut program, &env);
     let caps = sema::analyze_capabilities(&program, &env);
-    let vr = verify::verify_program(&program, &env, strict);
+    let vr = verify::verify_program_with_opts(&program, &env, verify::VerifyOptions { strict, fp_strict });
 
     if json {
         print!("{}", agent_json::render_verify_json(&vr, &caps, &file, &source, strict, &[]));
@@ -327,6 +354,8 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 fn cmd_certify(args: &[String]) -> Result<(), String> {
     let mut file: Option<String> = None;
     let mut strict = false;
+    let mut fp_strict = false;
+    let mut cloud_url: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut artifact_path: Option<PathBuf> = None;
     let mut policy = sema::CapabilityPolicy::default();
@@ -334,7 +363,12 @@ fn cmd_certify(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--strict" => strict = true,
+            "--fp-strict" => fp_strict = true,
             "--require-pure" => policy.require_pure = true,
+            "--cloud" => {
+                i += 1;
+                cloud_url = Some(args.get(i).ok_or("missing URL after `--cloud`")?.clone());
+            }
             "--deny-effect" => {
                 i += 1;
                 let svc = args.get(i).ok_or("missing service name after `--deny-effect`")?;
@@ -355,14 +389,34 @@ fn cmd_certify(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let file = file.ok_or("usage: kolvyr certify <file.kvr> [--strict] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]")?;
+    let file = file.ok_or("usage: kolvyr certify <file.kvr> [--strict] [--fp-strict] [--cloud URL] [--deny-effect S] [--require-pure] [-o out.proof.json] [--artifact bin]")?;
+    if let Some(url) = cloud_url {
+        let source = fs::read_to_string(&file).map_err(|e| format!("failed to read `{}`: {}", file, e))?;
+        let denied: Vec<String> = policy.deny_effects.iter().map(|s| format!("\"{}\"", agent_json::json_esc(s))).collect();
+        let payload = format!(
+            "{{\"code\":\"{}\",\"strict\":{},\"fp_strict\":{},\"require_pure\":{},\"deny_effects\":[{}]}}",
+            agent_json::json_esc(&source), strict, fp_strict, policy.require_pure, denied.join(",")
+        );
+        let (status, resp) = cloud::cloud_post_json(&url, "/v1/certify", &payload)?;
+        if status >= 400 {
+            eprint!("{}", resp);
+            process::exit(1);
+        }
+        if let Some(op) = out_path {
+            fs::write(&op, &resp).map_err(|e| format!("failed to write `{}`: {}", op.display(), e))?;
+            println!("Certified (cloud) `{}` -> `{}`", file, op.display());
+        } else {
+            print!("{}", resp);
+        }
+        return Ok(());
+    }
     let (mut program, source) = loader::load_program(Path::new(&file))?;
     mono::monomorphize(&mut program);
     let env = sema::check_with_policy(&mut program, &policy)
         .map_err(|ds| span::render_diagnostics(&ds, &file, &source))?;
     let soa_report = soa_opt::optimize_and_plan(&mut program, &env);
     let caps = sema::analyze_capabilities(&program, &env);
-    let vr = verify::verify_program(&program, &env, strict);
+    let vr = verify::verify_program_with_opts(&program, &env, verify::VerifyOptions { strict, fp_strict });
 
     if vr.disproved > 0 || (strict && vr.unknown > 0) {
         let rendered = span::render_diagnostics(&vr.diagnostics, &file, &source);
@@ -401,6 +455,7 @@ fn cmd_certify(args: &[String]) -> Result<(), String> {
         &soa_report,
         &cert::CertOptions {
             strict,
+            fp_strict,
             policy,
             binary_sha256,
         },
@@ -482,6 +537,7 @@ fn cmd_spec(args: &[String]) -> Result<(), String> {
 fn cmd_explain(args: &[String]) -> Result<(), String> {
     let mut file: Option<String> = None;
     let mut strict = false;
+    let mut fp_strict = false;
     let mut markdown = false;
     let mut json = false;
     let mut policy = sema::CapabilityPolicy::default();
@@ -489,6 +545,7 @@ fn cmd_explain(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--strict" => strict = true,
+            "--fp-strict" => fp_strict = true,
             "--markdown" | "--pr-badge" => markdown = true,
             "--json" => json = true,
             "--require-pure" => policy.require_pure = true,
@@ -502,7 +559,7 @@ fn cmd_explain(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let file = file.ok_or("usage: kolvyr explain <file.kvr|proof.json> [--strict] [--deny-effect S] [--require-pure] [--markdown] [--json]")?;
+    let file = file.ok_or("usage: kolvyr explain <file.kvr|proof.json> [--strict] [--fp-strict] [--deny-effect S] [--require-pure] [--markdown] [--json]")?;
 
     let rep = if file.ends_with(".json") {
         let content = fs::read_to_string(&file).map_err(|e| format!("failed to read `{}`: {}", file, e))?;
@@ -514,8 +571,8 @@ fn cmd_explain(args: &[String]) -> Result<(), String> {
             .map_err(|ds| span::render_diagnostics(&ds, &file, &source))?;
         let soa = soa_opt::optimize_and_plan(&mut program, &env);
         let caps = sema::analyze_capabilities(&program, &env);
-        let vr = verify::verify_program(&program, &env, strict);
-        spec::explain_program(&file, &source, &program, &env, &vr, &caps, &soa, strict, &policy)
+        let vr = verify::verify_program_with_opts(&program, &env, verify::VerifyOptions { strict, fp_strict });
+        spec::explain_program(&file, &source, &program, &env, &vr, &caps, &soa, strict, fp_strict, &policy)
     };
 
     if json {
@@ -529,6 +586,102 @@ fn cmd_explain(args: &[String]) -> Result<(), String> {
         process::exit(1);
     }
     Ok(())
+}
+
+fn cmd_lock(args: &[String]) -> Result<(), String> {
+    let mut inputs: Vec<String> = Vec::new();
+    let mut lockfile = PathBuf::from("kolvyr.lock.json");
+    let mut check_mode = false;
+    let mut markdown = false;
+    let mut json = false;
+    let mut policy = lock::LockPolicy::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lockfile" => {
+                i += 1;
+                lockfile = PathBuf::from(args.get(i).ok_or("missing path after `--lockfile`")?);
+            }
+            "--check" => check_mode = true,
+            "--markdown" | "--pr-badge" => markdown = true,
+            "--json" => json = true,
+            "--strict" => policy.strict = true,
+            "--no-strict" => policy.strict = false,
+            "--fp-strict" => policy.fp_strict = true,
+            "--require-pure" => policy.require_pure = true,
+            "--deny-effect" => {
+                i += 1;
+                let svc = args.get(i).ok_or("missing service name after `--deny-effect`")?;
+                policy.deny_effects.insert(svc.clone());
+            }
+            x if x.starts_with('-') => return Err(format!("unknown flag `{}`", x)),
+            x => inputs.push(x.to_string()),
+        }
+        i += 1;
+    }
+
+    if check_mode {
+        let content = fs::read_to_string(&lockfile)
+            .map_err(|e| format!("failed to read lockfile `{}`: {}", lockfile.display(), e))?;
+        let lf = lock::parse_lock_json(&content)?;
+        let rep = lock::check_against_lock_disk(&lf);
+        if json {
+            print!("{}", lock::render_lock_check_json(&rep));
+        } else if markdown {
+            print!("{}", lock::render_lock_check_markdown(&rep));
+        } else {
+            print!("{}", lock::render_lock_check_human(&rep));
+        }
+        if !rep.ok {
+            process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if inputs.is_empty() {
+        return Err("usage: kolvyr lock <paths...> [--lockfile kolvyr.lock.json] [--fp-strict] [--deny-effect S] [--require-pure]".into());
+    }
+    let paths = lock::collect_kvr_paths(&inputs)?;
+    let lf = lock::generate_lock_from_paths(&paths, &policy)?;
+    let out = lock::render_lock_json(&lf);
+    if let Some(parent) = lockfile.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create `{}`: {}", parent.display(), e))?;
+    }
+    fs::write(&lockfile, &out)
+        .map_err(|e| format!("failed to write `{}`: {}", lockfile.display(), e))?;
+    if json {
+        print!("{}", out);
+    } else {
+        println!(
+            "Locked {} file(s) -> `{}` (lock_sha256: {}...)",
+            lf.files.len(),
+            lockfile.display(),
+            &lf.lock_sha256[..16]
+        );
+    }
+    Ok(())
+}
+
+fn cmd_serve(args: &[String]) -> Result<(), String> {
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" => {
+                i += 1;
+                host = args.get(i).ok_or("missing host after `--host`")?.clone();
+            }
+            "--port" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing port after `--port`")?;
+                port = p.parse::<u16>().map_err(|_| format!("invalid port `{}`", p))?;
+            }
+            x => return Err(format!("unknown flag `{}`", x)),
+        }
+        i += 1;
+    }
+    cloud::run_serve(&host, port)
 }
 
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
@@ -623,7 +776,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut emit_ts = false;
     let mut emit_wat = false;
     let mut require_verified = false;
+    let mut fp_strict = false;
     let mut emit_python = false;
+    let mut cloud_url: Option<String> = None;
     let mut json = false;
     let mut policy = sema::CapabilityPolicy::default();
 
@@ -643,6 +798,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--wasm" => wasm = true,
             "--emit-ts" => emit_ts = true,
             "--emit-wat" => emit_wat = true,
+            "--fp-strict" => fp_strict = true,
+            "--cloud" => {
+                i += 1;
+                cloud_url = Some(args.get(i).ok_or("missing URL after `--cloud`")?.clone());
+            }
             "--verified" => {
                 require_verified = true;
                 elide_verified = true;
@@ -661,7 +821,61 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let file = file.ok_or("usage: kolvyr build <file.kvr> [-o out] [--release] [--vec-report] [--cuda] [--verified-elide-checks] [--shared] [--wasm] [--emit-ts] [--emit-wat] [--verified] [--emit-python] [--deny-effect S] [--require-pure] [--json]")?;
+    let file = file.ok_or("usage: kolvyr build <file.kvr> [-o out] [--release] [--vec-report] [--cuda] [--verified-elide-checks] [--shared] [--wasm] [--emit-ts] [--emit-wat] [--verified] [--fp-strict] [--cloud URL] [--emit-python] [--deny-effect S] [--require-pure] [--json]")?;
+
+    if let Some(url) = cloud_url {
+        if !wasm {
+            return Err("`--cloud` build currently supports `--wasm` target".into());
+        }
+        let stem = Path::new(&file).file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+        let out_exe = out_path.unwrap_or_else(|| PathBuf::from(format!("{}.wasm", stem)));
+        let source = fs::read_to_string(&file).map_err(|e| format!("failed to read `{}`: {}", file, e))?;
+        let denied: Vec<String> = policy.deny_effects.iter().map(|s| format!("\"{}\"", agent_json::json_esc(s))).collect();
+        let payload = format!(
+            "{{\"code\":\"{}\",\"name\":\"{}\",\"strict\":true,\"fp_strict\":{},\"require_pure\":{},\"deny_effects\":[{}],\"emit_ts\":{},\"emit_wat\":{}}}",
+            agent_json::json_esc(&source),
+            agent_json::json_esc(out_exe.file_stem().and_then(|s| s.to_str()).unwrap_or(stem)),
+            fp_strict,
+            policy.require_pure,
+            denied.join(","),
+            emit_ts,
+            emit_wat
+        );
+        let (status, resp) = cloud::cloud_post_json(&url, "/v1/compile/wasm", &payload)?;
+        if status >= 400 {
+            eprint!("{}", resp);
+            process::exit(1);
+        }
+        let v = mcp::parse_json(&resp)?;
+        let b64 = v.get("wasm_base64").and_then(mcp::JsonVal::as_str).ok_or("cloud response missing wasm_base64")?;
+        let wasm_bytes = cloud::base64_decode(b64)?;
+        if let Some(parent) = out_exe.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&out_exe, &wasm_bytes).map_err(|e| e.to_string())?;
+        let out_dir = out_exe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let out_stem = out_exe.file_stem().and_then(|s| s.to_str()).unwrap_or(stem);
+        if emit_ts {
+            if let Some(ts) = v.get("ts_wrapper").and_then(mcp::JsonVal::as_str) {
+                fs::write(out_dir.join(format!("{}.ts", out_stem)), ts).map_err(|e| e.to_string())?;
+            }
+            if let Some(js) = v.get("js_wrapper").and_then(mcp::JsonVal::as_str) {
+                fs::write(out_dir.join(format!("{}.mjs", out_stem)), js).map_err(|e| e.to_string())?;
+            }
+        }
+        if emit_wat {
+            if let Some(wt) = v.get("wat").and_then(mcp::JsonVal::as_str) {
+                fs::write(out_dir.join(format!("{}.wat", out_stem)), wt).map_err(|e| e.to_string())?;
+            }
+        }
+        if json {
+            print!("{}", resp);
+        } else {
+            println!("Built WebAssembly module (cloud) `{}` ({} bytes)", out_exe.display(), wasm_bytes.len());
+        }
+        return Ok(());
+    }
+
     let (mut program, source) = loader::load_program(Path::new(&file))?;
     mono::monomorphize(&mut program);
     let env = match sema::check_with_policy(&mut program, &policy) {
@@ -679,7 +893,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let caps = sema::analyze_capabilities(&program, &env);
 
     let verified_fns = if require_verified || elide_verified {
-        let vr = verify::verify_program(&program, &env, require_verified);
+        let vr = verify::verify_program_with_opts(&program, &env, verify::VerifyOptions { strict: require_verified, fp_strict });
         if require_verified && (vr.disproved > 0 || vr.unknown > 0) {
             if json {
                 print!("{}", agent_json::render_build_json(&file, &source, false, None, Some(&caps), &vr.diagnostics));

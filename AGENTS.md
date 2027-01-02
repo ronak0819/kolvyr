@@ -29,7 +29,7 @@ Register Kolvyr directly in Claude Code, Cursor, Windsurf, Codex, or Antigravity
 { "mcpServers": { "kolvyr": { "command": "/path/to/kolvyr", "args": ["mcp"] } } }
 ```
 
-Tools exposed (8): `kolvyr_verify`, `kolvyr_certify`, `kolvyr_inspect`, `kolvyr_emit_cuda`, `kolvyr_build_shared`, `kolvyr_spec`, `kolvyr_explain`, `kolvyr_build_wasm`.
+Tools exposed (9): `kolvyr_verify`, `kolvyr_certify`, `kolvyr_inspect`, `kolvyr_emit_cuda`, `kolvyr_build_shared`, `kolvyr_spec`, `kolvyr_explain`, `kolvyr_build_wasm`, `kolvyr_lock`.
 
 Binary location after build: `./target/release/kolvyr` (`target\release\kolvyr.exe` on Windows).
 
@@ -72,11 +72,13 @@ When authoring Kolvyr kernels for a user or downstream Python codebase:
 | `src/cuda_gen.rs` | Standalone CUDA/cuBLAS (`.cu`) emitter (hot-column-only PCIe transfers) |
 | `src/ffi_gen.rs` | C ABI `KOLVYR_EXPORT` wrappers, `.h` header, Python `ctypes` wrapper + scalar boundary guards |
 | `src/agent_json.rs` | Machine-readable `--json` diagnostics, `capabilities`, and `repair_hint` output |
-| `src/mcp.rs` | Zero-dependency MCP JSON-RPC 2.0 stdio server (`kolvyr mcp`, 8 tools) |
+| `src/mcp.rs` | Zero-dependency MCP JSON-RPC 2.0 stdio server (`kolvyr mcp`, 9 tools) |
 | `src/cert.rs` | Pure-Rust FIPS 180-4 SHA-256 & `kolvyr.proof.cert.v1` emitter |
 | `src/spec.rs` | Static spec synthesizer, plain-English rule parser, 5-line Proof Receipt & PR badge |
+| `src/lock.rs` | AI regression proof-lock (`kolvyr.lock.v1`) & PR gate checker |
+| `src/cloud.rs` | Zero-dependency HTTP/1.1 Cloud Compile & Proof API server (`kolvyr serve`) + client (`--cloud`) |
 | `src/wasm_gen.rs` | Zero-dependency WebAssembly 1.0 binary encoder, WAT & TypeScript/ESM wrapper emitter |
-| `python/kolvyr/` | Zero-dependency `@kolvyr.shield` Python decorator (`rules`, `auto_spec`, `.receipt`, `.pr_badge`) |
+| `python/kolvyr/` | Zero-dependency `@kolvyr.shield` Python decorator (`rules`, `auto_spec`, `fp_strict`, `cloud`) |
 | `src/toolchain.rs` | Cross-platform GCC/OpenMP/OpenBLAS/`nvcc` invocation |
 | `src/main.rs` | CLI driver (`new`, `check`, `verify`, `certify`, `inspect`, `emit-c`, `emit-cuda`, `build`, `run`, `test`, `bench`) |
 | `src/tests.rs` | Unit + end-to-end native, Z3, capability-policy, cert & Python FFI tests |

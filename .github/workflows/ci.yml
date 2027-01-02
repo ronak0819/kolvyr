@@ -63,3 +63,17 @@ jobs:
           grep -q "Kolvyr_Verified" /tmp/demo2_badge.md
           ./target/release/kolvyr build benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr --wasm --verified --require-pure --emit-ts --emit-wat -o /tmp/demo2.wasm
           KOLVYR_BIN=./target/release/kolvyr node examples/wasm_edge_demo.mjs
+
+      - name: Test AI regression proof-lock PR gate & IEEE-754 QF_FP mode
+        run: |
+          ./target/release/kolvyr lock benchmarks/yc_demo/demo1_agent_guardrails.kvr benchmarks/yc_demo/demo2_nan_proof_ssm_softmax.kvr benchmarks/yc_demo/demo3_verified_particles.kvr --require-pure --deny-effect Net --lockfile /tmp/yc.lock.json
+          ./target/release/kolvyr lock --check --lockfile /tmp/yc.lock.json --markdown
+          cat <<'KVR' > /tmp/fp_overflow.kvr
+          export pure fn sq_pos(x: f64) -> f64
+              requires { x > 0.0 }
+              ensures { r => r > 0.0 }
+          {
+              return x * x
+          }
+          KVR
+          ! ./target/release/kolvyr verify /tmp/fp_overflow.kvr --strict --fp-strict

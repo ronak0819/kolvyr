@@ -1232,6 +1232,7 @@ fn build_receipt_lines(
     z3: usize,
     elapsed_ms: f64,
     strict: bool,
+    fp_strict: bool,
     pure: bool,
     denied: &[String],
     soa_tables: usize,
@@ -1254,6 +1255,11 @@ fn build_receipt_lines(
     } else {
         "Scalar/Vec kernel | check-elided native/Wasm ready".into()
     };
+    let model_note = if fp_strict {
+        "IEEE-754 QF_FP + scalar FFI guards"
+    } else {
+        "real-arith f64 model; scalar FFI guards active"
+    };
     let short_sha: String = sha.chars().take(16).collect();
     [
         format!("KOLVYR PROOF RECEIPT  {}  {}", badge, file),
@@ -1263,7 +1269,7 @@ fn build_receipt_lines(
         ),
         format!("Safety:  {} | pure={} | denied=[{}]", safety_str, pure, denied_str),
         format!("Perf:    {}", perf_str),
-        format!("Receipt: sha256:{}  (real-arith f64 model; scalar FFI guards active)", short_sha),
+        format!("Receipt: sha256:{}  ({})", short_sha, model_note),
     ]
 }
 
@@ -1276,6 +1282,7 @@ pub fn explain_program(
     caps: &CapabilityReport,
     soa: &InspectReport,
     strict: bool,
+    fp_strict: bool,
     policy: &CapabilityPolicy,
 ) -> ExplainReport {
     let certified = report.disproved == 0 && (!strict || report.unknown == 0);
@@ -1315,6 +1322,7 @@ pub fn explain_program(
         soa,
         &cert::CertOptions {
             strict,
+            fp_strict,
             policy: policy.clone(),
             binary_sha256: None,
         },
@@ -1378,6 +1386,7 @@ pub fn explain_program(
         z3,
         report.elapsed_ms,
         strict,
+        fp_strict,
         caps.pure,
         &denied_effects,
         soa.soa_structs.len(),
@@ -1428,6 +1437,7 @@ pub fn explain_cert_json(json_str: &str) -> Result<ExplainReport, String> {
 
     let pol = val.get("policy");
     let strict = pol.and_then(|p| p.get("strict")).and_then(JsonVal::as_bool).unwrap_or(true);
+    let fp_strict = pol.and_then(|p| p.get("fp_strict")).and_then(JsonVal::as_bool).unwrap_or(false);
     let denied_effects: Vec<String> = pol
         .and_then(|p| p.get("deny_effects"))
         .and_then(JsonVal::as_arr)
@@ -1508,6 +1518,7 @@ pub fn explain_cert_json(json_str: &str) -> Result<ExplainReport, String> {
         z3,
         elapsed_ms,
         strict,
+        fp_strict,
         pure,
         &denied_effects,
         soa_tables,

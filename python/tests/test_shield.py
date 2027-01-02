@@ -117,6 +117,80 @@ class TestKolvyrShield(unittest.TestCase):
         badge = kolvyr.explain(auto_softmax, markdown=True)
         self.assertIn("https://img.shields.io/badge/Kolvyr_Verified-", badge)
 
+    def test_cloud_shield_and_local_fp_strict(self) -> None:
+        import socket
+        import subprocess
+        import time
+        import urllib.request
+
+        # Pick free ephemeral port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        kolvyr_bin = str(kolvyr.find_kolvyr_bin())
+        proc = subprocess.Popen(
+            [kolvyr_bin, "serve", "--host", "127.0.0.1", "--port", str(port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            # Wait for /health
+            ready = False
+            for _ in range(40):
+                try:
+                    with urllib.request.urlopen(f"{base_url}/health", timeout=1) as r:
+                        if r.status == 200:
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(0.05)
+            self.assertTrue(ready, "cloud server did not become ready")
+
+            @kolvyr.shield(
+                cloud=base_url,
+                rules=["x <= max_x", "sum_exp at least 1", "eps must be positive", "result between 0 and 1", "no network"],
+                auto_spec=True,
+            )
+            def cloud_softmax(x: float, max_x: float, sum_exp: float, eps: float) -> float:
+                return math.exp(x - max_x) / (sum_exp + eps)
+
+            self.assertTrue(cloud_softmax.cloud_verified)
+            self.assertTrue(cloud_softmax.wasm_bytes.startswith(b"\x00asm\x01\x00\x00\x00"))
+            self.assertIn("export interface KolvyrWasmModule", cloud_softmax.ts_wrapper)
+            self.assertEqual(len(cloud_softmax.receipt.strip().splitlines()), 5)
+            self.assertIn("Kolvyr_Verified", cloud_softmax.pr_badge)
+            p = cloud_softmax(0.0, 2.0, 3.5, 1e-6)
+            self.assertGreaterEqual(p, 0.0)
+            self.assertLessEqual(p, 1.0)
+
+            with self.assertRaises(kolvyr.VerificationError):
+                @kolvyr.shield(
+                    cloud=base_url,
+                    requires=["b != 0.0"],
+                    ensures=["r == 42.0"],
+                )
+                def bad_cloud(a: float, b: float) -> float:
+                    return a / b
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+        # Also test local --fp-strict mode catches IEEE-754 overflow
+        with self.assertRaises(kolvyr.VerificationError):
+            @kolvyr.shield(
+                requires=["x > 0.0"],
+                ensures=["r > 0.0"],
+                fp_strict=True,
+                cache_dir=self.cache,
+            )
+            def fp_overflow_sq(x: float) -> float:
+                return x * x
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

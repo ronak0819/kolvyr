@@ -15,6 +15,7 @@ use crate::codegen;
 use crate::cuda_gen;
 use crate::ffi_gen;
 use crate::loader;
+use crate::lock;
 use crate::mono;
 use crate::sema::{self, CapabilityPolicy};
 use crate::soa_opt;
@@ -433,7 +434,7 @@ pub fn handle_json_rpc_line(line: &str) -> Option<String> {
     let resp = match method {
         "initialize" => {
             let result = format!(
-                "{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"kolvyr-mcp\",\"version\":\"0.5.0\"}}}}",
+                "{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"kolvyr-mcp\",\"version\":\"0.6.0\"}}}}",
             );
             rpc_ok(&id_json, &result)
         }
@@ -476,12 +477,13 @@ fn tools_list_json() -> String {
     r#"{"tools":[
   {
     "name":"kolvyr_verify",
-    "description":"Formally verify Kolvyr (.kvr) code with the built-in symbolic prover + Z3 SMT-LIB2 backend and enforce zero-trust capability sandboxing (--deny-effect / --require-pure). Returns structured JSON with ok, capabilities, counterexamples, and repair_hint strings for self-repair.",
+    "description":"Formally verify Kolvyr (.kvr) code with the built-in symbolic prover + Z3 SMT-LIB2 backend (optional IEEE-754 QF_FP via fp_strict) and enforce zero-trust capability sandboxing (--deny-effect / --require-pure). Returns structured JSON with ok, capabilities, counterexamples, and repair_hint strings for self-repair.",
     "inputSchema":{
       "type":"object",
       "properties":{
         "code":{"type":"string","description":"Kolvyr (.kvr) source code to verify"},
         "strict":{"type":"boolean","description":"Fail on unknown proof obligations (default: true)"},
+        "fp_strict":{"type":"boolean","description":"Use Z3 IEEE-754 QF_FP for eligible f64 obligations (default: false)"},
         "require_pure":{"type":"boolean","description":"Reject any function with needs/provide or impure builtins (default: false)"},
         "deny_effects":{"type":"array","items":{"type":"string"},"description":"Forbidden service names (e.g. [\"Net\", \"FileSystem\"])"}
       },
@@ -496,6 +498,7 @@ fn tools_list_json() -> String {
       "properties":{
         "code":{"type":"string","description":"Kolvyr (.kvr) source code to certify"},
         "strict":{"type":"boolean","description":"Fail on unknown obligations (default: true)"},
+        "fp_strict":{"type":"boolean","description":"Use Z3 IEEE-754 QF_FP for eligible f64 obligations (default: false)"},
         "require_pure":{"type":"boolean","description":"Enforce pure-only code (default: false)"},
         "deny_effects":{"type":"array","items":{"type":"string"},"description":"Forbidden service names"}
       },
@@ -579,10 +582,28 @@ fn tools_list_json() -> String {
         "emit_ts":{"type":"boolean","description":"Emit .ts and .mjs wrappers (default: true)"},
         "emit_wat":{"type":"boolean","description":"Emit human-readable .wat summary (default: false)"},
         "strict":{"type":"boolean","description":"Fail on unknown obligations (default: true)"},
+        "fp_strict":{"type":"boolean","description":"Use Z3 IEEE-754 QF_FP for eligible f64 obligations (default: false)"},
         "require_pure":{"type":"boolean","description":"Enforce pure-only code (default: false)"},
         "deny_effects":{"type":"array","items":{"type":"string"},"description":"Forbidden service names"}
       },
       "required":["code"]
+    }
+  },
+  {
+    "name":"kolvyr_lock",
+    "description":"Generate or check an AI regression proof-lock manifest (kolvyr.lock.v1) to block contract weakening, function removal, or capability escalation while allowing safe body refactors.",
+    "inputSchema":{
+      "type":"object",
+      "properties":{
+        "action":{"type":"string","description":"generate | check (default: generate)"},
+        "files":{"type":"array","items":{"type":"object"},"description":"List of {path, code} entries"},
+        "lock_json":{"type":"string","description":"Existing kolvyr.lock.v1 JSON string (required when action=check)"},
+        "strict":{"type":"boolean","description":"Fail on unknown obligations (default: true)"},
+        "fp_strict":{"type":"boolean","description":"Use Z3 IEEE-754 QF_FP for eligible f64 obligations (default: false)"},
+        "require_pure":{"type":"boolean","description":"Enforce pure-only code (default: false)"},
+        "deny_effects":{"type":"array","items":{"type":"string"},"description":"Forbidden service names"}
+      },
+      "required":["files"]
     }
   }
 ]}"#.replace('\n', "")
@@ -628,6 +649,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> (String, bool) {
         "kolvyr_spec" => tool_spec(args),
         "kolvyr_explain" => tool_explain(args),
         "kolvyr_build_wasm" => tool_build_wasm(args),
+        "kolvyr_lock" => tool_lock(args),
         other => (
             format!("{{\"ok\":false,\"error\":\"unknown tool `{}`\"}}", json_esc(other)),
             true,
@@ -641,6 +663,7 @@ fn tool_verify(args: Option<&JsonVal>) -> (String, bool) {
         None => return ("{\"ok\":false,\"error\":\"missing required argument `code`\"}".into(), true),
     };
     let strict = args.and_then(|a| a.get("strict")).and_then(JsonVal::as_bool).unwrap_or(true);
+    let fp_strict = args.and_then(|a| a.get("fp_strict")).and_then(JsonVal::as_bool).unwrap_or(false);
     let policy = extract_policy(args);
 
     let tmp = match TempFile::new("verify", "kvr", code) {
@@ -664,7 +687,7 @@ fn tool_verify(args: Option<&JsonVal>) -> (String, bool) {
     };
     let _ = soa_opt::optimize_and_plan(&mut program, &env);
     let caps = sema::analyze_capabilities(&program, &env);
-    let vr = verify::verify_program(&program, &env, strict);
+    let vr = verify::verify_program_with_opts(&program, &env, verify::VerifyOptions { strict, fp_strict });
     let ok = vr.disproved == 0 && (!strict || vr.unknown == 0);
     let json = agent_json::render_verify_json(&vr, &caps, file_label, &source, strict, &[]);
     (json, !ok)
@@ -676,6 +699,7 @@ fn tool_certify(args: Option<&JsonVal>) -> (String, bool) {
         None => return ("{\"ok\":false,\"error\":\"missing required argument `code`\"}".into(), true),
     };
     let strict = args.and_then(|a| a.get("strict")).and_then(JsonVal::as_bool).unwrap_or(true);
+    let fp_strict = args.and_then(|a| a.get("fp_strict")).and_then(JsonVal::as_bool).unwrap_or(false);
     let policy = extract_policy(args);
 
     let tmp = match TempFile::new("certify", "kvr", code) {
@@ -699,7 +723,7 @@ fn tool_certify(args: Option<&JsonVal>) -> (String, bool) {
     };
     let soa_report = soa_opt::optimize_and_plan(&mut program, &env);
     let caps = sema::analyze_capabilities(&program, &env);
-    let vr = verify::verify_program(&program, &env, strict);
+    let vr = verify::verify_program_with_opts(&program, &env, verify::VerifyOptions { strict, fp_strict });
     if vr.disproved > 0 || (strict && vr.unknown > 0) {
         let json = agent_json::render_verify_json(&vr, &caps, file_label, &source, strict, &[]);
         return (json, true);
@@ -727,6 +751,7 @@ fn tool_certify(args: Option<&JsonVal>) -> (String, bool) {
         &soa_report,
         &cert::CertOptions {
             strict,
+            fp_strict,
             policy,
             binary_sha256: None,
         },
@@ -842,6 +867,7 @@ fn tool_build_shared(args: Option<&JsonVal>) -> (String, bool) {
             .unwrap_or("kolvyr_kernel"),
     );
     let strict = args.and_then(|a| a.get("strict")).and_then(JsonVal::as_bool).unwrap_or(true);
+    let fp_strict = args.and_then(|a| a.get("fp_strict")).and_then(JsonVal::as_bool).unwrap_or(false);
     let policy = extract_policy(args);
 
     let out_dir: PathBuf = match args.and_then(|a| a.get("output_dir")).and_then(JsonVal::as_str) {
@@ -875,7 +901,7 @@ fn tool_build_shared(args: Option<&JsonVal>) -> (String, bool) {
     };
     let soa_report = soa_opt::optimize_and_plan(&mut program, &env);
     let caps = sema::analyze_capabilities(&program, &env);
-    let vr = verify::verify_program(&program, &env, strict);
+    let vr = verify::verify_program_with_opts(&program, &env, verify::VerifyOptions { strict, fp_strict });
     if vr.disproved > 0 || (strict && vr.unknown > 0) {
         return (
             agent_json::render_verify_json(&vr, &caps, "<mcp_input.kvr>", &source, strict, &[]),
@@ -935,6 +961,7 @@ fn tool_build_shared(args: Option<&JsonVal>) -> (String, bool) {
         &soa_report,
         &cert::CertOptions {
             strict,
+            fp_strict,
             policy,
             binary_sha256: bin_sha,
         },
@@ -1013,6 +1040,7 @@ fn tool_explain(args: Option<&JsonVal>) -> (String, bool) {
         }
     } else if let Some(code) = args.and_then(|a| a.get("code")).and_then(JsonVal::as_str) {
         let strict = args.and_then(|a| a.get("strict")).and_then(JsonVal::as_bool).unwrap_or(true);
+        let fp_strict = args.and_then(|a| a.get("fp_strict")).and_then(JsonVal::as_bool).unwrap_or(false);
         let policy = extract_policy(args);
         let tmp = match TempFile::new("explain", "kvr", code) {
             Ok(t) => t,
@@ -1034,8 +1062,8 @@ fn tool_explain(args: Option<&JsonVal>) -> (String, bool) {
         };
         let soa = soa_opt::optimize_and_plan(&mut program, &env);
         let caps = sema::analyze_capabilities(&program, &env);
-        let vr = verify::verify_program(&program, &env, strict);
-        spec::explain_program("<mcp_input.kvr>", &source, &program, &env, &vr, &caps, &soa, strict, &policy)
+        let vr = verify::verify_program_with_opts(&program, &env, verify::VerifyOptions { strict, fp_strict });
+        spec::explain_program("<mcp_input.kvr>", &source, &program, &env, &vr, &caps, &soa, strict, fp_strict, &policy)
     } else {
         return ("{\"ok\":false,\"error\":\"provide either `code` or `cert_json`\"}".into(), true);
     };
@@ -1059,6 +1087,7 @@ fn tool_build_wasm(args: Option<&JsonVal>) -> (String, bool) {
             .unwrap_or("kolvyr_kernel"),
     );
     let strict = args.and_then(|a| a.get("strict")).and_then(JsonVal::as_bool).unwrap_or(true);
+    let fp_strict = args.and_then(|a| a.get("fp_strict")).and_then(JsonVal::as_bool).unwrap_or(false);
     let emit_ts = args.and_then(|a| a.get("emit_ts")).and_then(JsonVal::as_bool).unwrap_or(true);
     let emit_wat = args.and_then(|a| a.get("emit_wat")).and_then(JsonVal::as_bool).unwrap_or(false);
     let policy = extract_policy(args);
@@ -1094,7 +1123,7 @@ fn tool_build_wasm(args: Option<&JsonVal>) -> (String, bool) {
     };
     let soa_report = soa_opt::optimize_and_plan(&mut program, &env);
     let caps = sema::analyze_capabilities(&program, &env);
-    let vr = verify::verify_program(&program, &env, strict);
+    let vr = verify::verify_program_with_opts(&program, &env, verify::VerifyOptions { strict, fp_strict });
     if vr.disproved > 0 || (strict && vr.unknown > 0) {
         return (
             agent_json::render_verify_json(&vr, &caps, "<mcp_input.kvr>", &source, strict, &[]),
@@ -1160,7 +1189,7 @@ fn tool_build_wasm(args: Option<&JsonVal>) -> (String, bool) {
         &vr,
         &caps,
         &soa_report,
-        &cert::CertOptions { strict, policy, binary_sha256: Some(wasm_sha.clone()) },
+        &cert::CertOptions { strict, fp_strict, policy, binary_sha256: Some(wasm_sha.clone()) },
     );
     let cert_path = out_dir.join(format!("{}.proof.json", stem));
     if let Err(e) = fs::write(&cert_path, &cert_json) {
@@ -1185,4 +1214,48 @@ fn tool_build_wasm(args: Option<&JsonVal>) -> (String, bool) {
         caps.pure
     );
     (out, false)
+}
+
+fn tool_lock(args: Option<&JsonVal>) -> (String, bool) {
+    let action = args
+        .and_then(|a| a.get("action"))
+        .and_then(JsonVal::as_str)
+        .unwrap_or("generate");
+    let Some(files_arr) = args.and_then(|a| a.get("files")).and_then(JsonVal::as_arr) else {
+        return ("{\"ok\":false,\"error\":\"missing required array argument `files`\"}".into(), true);
+    };
+    let mut entries = Vec::new();
+    let mut current_map = BTreeMap::new();
+    for item in files_arr {
+        let p = item.get("path").and_then(JsonVal::as_str).unwrap_or("kernel.kvr").to_string();
+        let c = item.get("code").and_then(JsonVal::as_str).unwrap_or("").to_string();
+        current_map.insert(p.clone(), c.clone());
+        entries.push((p, c));
+    }
+
+    if action == "check" {
+        let Some(lj) = args.and_then(|a| a.get("lock_json")).and_then(JsonVal::as_str) else {
+            return ("{\"ok\":false,\"error\":\"missing `lock_json` for action=check\"}".into(), true);
+        };
+        let lf = match lock::parse_lock_json(lj) {
+            Ok(x) => x,
+            Err(e) => return (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)), true),
+        };
+        let rep = lock::check_against_lock_sources(&lf, &current_map);
+        return (lock::render_lock_check_json(&rep), !rep.ok);
+    }
+
+    let strict = args.and_then(|a| a.get("strict")).and_then(JsonVal::as_bool).unwrap_or(true);
+    let fp_strict = args.and_then(|a| a.get("fp_strict")).and_then(JsonVal::as_bool).unwrap_or(false);
+    let policy = extract_policy(args);
+    let lp = lock::LockPolicy {
+        strict,
+        fp_strict,
+        require_pure: policy.require_pure,
+        deny_effects: policy.deny_effects,
+    };
+    match lock::generate_lock_from_sources(&entries, &lp) {
+        Ok(lf) => (lock::render_lock_json(&lf), false),
+        Err(e) => (format!("{{\"ok\":false,\"error\":\"{}\"}}", json_esc(&e)), true),
+    }
 }

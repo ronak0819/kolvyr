@@ -9,6 +9,7 @@ use crate::verify::VerifyReport;
 #[derive(Debug, Clone)]
 pub struct CertOptions {
     pub strict: bool,
+    pub fp_strict: bool,
     pub policy: CapabilityPolicy,
     pub binary_sha256: Option<String>,
 }
@@ -185,23 +186,29 @@ pub fn build_certificate_json(
         ));
     }
 
+    let arith_model = if opts.fp_strict {
+        "IEEE-754 QF_FP (RNE, finite inputs, overflow-to-Inf and NaN checked via Z3) for eligible f64 obligations; transcendental functions (exp/log/sin/cos/tan/tanh/pow) fall back to Real arithmetic (QF_NIRA) with domain axioms."
+    } else {
+        "Real-arithmetic model for f64/f32 (rounding, subnormals, and NaN bit-patterns are not bit-blasted unless --fp-strict is enabled); exact integer arithmetic with interval-triggered overflow checks."
+    };
+
     let body = format!(
         r#"  "schema": "kolvyr.proof.cert.v1",
-  "kolvyr_version": "0.5.0",
+  "kolvyr_version": "0.6.0",
   "status": "certified",
   "source_file": "{file}",
   "source_sha256": "{src_hash}",
   "artifact_c_sha256": "{c_hash}",
   "artifact_cuda_sha256": "{cu_hash}",
   "artifact_binary_sha256": {bin_hash},
-  "policy": {{ "strict": {strict}, "require_pure": {req_pure}, "deny_effects": [{denied}] }},
+  "policy": {{ "strict": {strict}, "fp_strict": {fp_strict}, "require_pure": {req_pure}, "deny_effects": [{denied}] }},
   "z3_available": {z3_ok},
   "elapsed_ms": {elapsed:.3},
   "capabilities": {caps_json},
   "trust_boundary": {{
-    "arithmetic_model": "Real-arithmetic model for f64/f32 (rounding, subnormals, and NaN bit-patterns are not bit-blasted with IEEE-754 QF_FP); exact integer arithmetic with interval-triggered overflow checks.",
+    "arithmetic_model": "{arith_model}",
     "domain_proofs": "Proves explicit requires/ensures/invariant/forall contracts, division/modulo by zero, Vec/Table indexing bounds, and sqrt (>= 0) / log (> 0) domain obligations, plus domain axioms for abs_f64, exp (> 0; x <= 0 => exp(x) <= 1), sqrt (>= 0), min_f64, max_f64, clamp_f64.",
-    "ffi_boundary": "Inner loops of verified functions elide redundant bounds/contract checks; scalar requires preconditions are re-checked at untrusted Python/C FFI entrypoints (raising ValueError / panicking on violation), while forall table invariants remain caller obligations across raw pointers."
+    "ffi_boundary": "Inner loops of verified functions elide redundant bounds/contract checks; scalar requires preconditions are re-checked at untrusted Python/TS/C FFI entrypoints (raising ValueError / RangeError on violation), while forall table invariants remain caller obligations across raw pointers."
   }},
   "soa_metrics": {{
     "fused_sweep_count": {fused},
@@ -227,8 +234,10 @@ pub fn build_certificate_json(
         cu_hash = cu_hash,
         bin_hash = bin_hash_json,
         strict = opts.strict,
+        fp_strict = opts.fp_strict,
         req_pure = opts.policy.require_pure,
         denied = denied.join(", "),
+        arith_model = arith_model,
         z3_ok = report.z3_available,
         elapsed = report.elapsed_ms,
         caps_json = render_capabilities_json(caps),

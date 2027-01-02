@@ -1,7 +1,8 @@
-"""Zero-syntax `@kolvyr.shield` Python decorator backed by Kolvyr v0.5."""
+"""Zero-syntax `@kolvyr.shield` Python decorator backed by Kolvyr v0.6."""
 from __future__ import annotations
 
 import array
+import base64
 import hashlib
 import importlib.util
 import json
@@ -9,6 +10,8 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -56,8 +59,8 @@ def find_kolvyr_bin() -> Path:
             return cand
 
     raise FileNotFoundError(
-        "Could not locate `kolvyr` compiler binary. Build it with `cargo build --release` "
-        "or set KOLVYR_BIN=/path/to/kolvyr."
+        "Could not locate `kolvyr` compiler binary. Build it with `cargo build --release`, "
+        "set KOLVYR_BIN=/path/to/kolvyr, or pass cloud='https://...' to @kolvyr.shield."
     )
 
 
@@ -73,6 +76,51 @@ def _load_wrapper_module(wrapper_path: Path, mod_name: str) -> Any:
     sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def _cloud_post(cloud_url: str, route: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    url = cloud_url.rstrip("/") + route
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            return e.code, json.loads(raw)
+        except json.JSONDecodeError:
+            return e.code, {"ok": False, "error": raw}
+
+
+def _raise_verification_error(fn_name: str, v_data: dict[str, Any], kvr_source: str, fallback: str = "") -> None:
+    diags = v_data.get("diagnostics", [])
+    first = diags[0] if diags else {}
+    code = first.get("code")
+    hint = first.get("repair_hint")
+    msg = first.get("message") or v_data.get("error") or fallback
+    cex = None
+    for fn_rep in v_data.get("functions", []):
+        for ob in fn_rep.get("obligations", []):
+            if ob.get("counterexample"):
+                cex = ob["counterexample"]
+                break
+    full_msg = f"Kolvyr shield rejected `{fn_name}` [{code or 'ERR'}]: {msg}"
+    if hint:
+        full_msg += f"\n  repair_hint: {hint}"
+    raise VerificationError(
+        full_msg,
+        code=code,
+        diagnostics=diags,
+        counterexample=cex,
+        repair_hint=hint,
+        kvr_source=kvr_source,
+    )
 
 
 def explain(fn: Callable[..., Any], *, markdown: bool = False) -> str:
@@ -101,24 +149,20 @@ def shield(
     invariants: list[str] | None = None,
     rules: list[str] | None = None,
     auto_spec: bool = False,
+    fp_strict: bool = False,
+    cloud: str | None = None,
     deny: list[str] | None = None,
     pure: bool = True,
     strict: bool = True,
     cache_dir: str | Path | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Verify, capability-sandbox, and compile a Python function into a native AVX2/OpenMP library.
+    """Verify, capability-sandbox, and compile a Python function into native AVX2/OpenMP or Cloud Wasm.
 
-    Supports plain-English rules (`rules=["eps must be positive", "result between 0 and 1", "no network"]`)
-    and automatic contract synthesis (`auto_spec=True`). Attaches `.receipt` (5-line Proof Receipt)
-    and `.pr_badge` (Shields.io PR Markdown) to the returned callable.
-
-    Example:
-        import math, kolvyr
-
-        @kolvyr.shield(rules=["x <= max_x", "sum_exp >= 1.0", "eps must be positive", "no network"],
-                       auto_spec=True)
-        def stable_softmax_prob(x: float, max_x: float, sum_exp: float, eps: float) -> float:
-            return math.exp(x - max_x) / (sum_exp + eps)
+    Supports:
+    - Plain-English rules (`rules=["eps must be positive", "result between 0 and 1", "no network"]`)
+    - Automatic contract synthesis (`auto_spec=True`)
+    - IEEE-754 `QF_FP` strict mode (`fp_strict=True`)
+    - Zero-setup cloud mode (`cloud="http://..."` or `"https://..."`) with no local binary required.
     """
     deny_list = sorted(set(deny or []))
     req_list = list(requires or [])
@@ -134,6 +178,81 @@ def shield(
             invariants=inv_list,
             pure=pure,
         )
+
+        # Zero-setup Cloud mode: no local kolvyr, gcc, or Z3 binary needed!
+        if cloud:
+            kvr_source = tr.kvr_source
+            effective_pure = pure
+            effective_deny = list(deny_list)
+
+            if rule_list or auto_spec:
+                s_status, s_data = _cloud_post(
+                    cloud,
+                    "/v1/spec",
+                    {"code": kvr_source, "rules": rule_list},
+                )
+                if s_status == 200 and s_data.get("patched_source"):
+                    kvr_source = s_data["patched_source"]
+                    hints = s_data.get("policy_hints", {})
+                    if hints.get("require_pure"):
+                        effective_pure = True
+                    for d in hints.get("deny_effects", []):
+                        if d not in effective_deny:
+                            effective_deny.append(d)
+                    effective_deny.sort()
+
+            v_status, v_data = _cloud_post(
+                cloud,
+                "/v1/verify",
+                {
+                    "code": kvr_source,
+                    "strict": strict,
+                    "fp_strict": fp_strict,
+                    "require_pure": effective_pure,
+                    "deny_effects": effective_deny,
+                },
+            )
+            if v_status >= 400 or not v_data.get("ok", False):
+                _raise_verification_error(tr.fn_name, v_data, kvr_source)
+
+            c_status, c_data = _cloud_post(
+                cloud,
+                "/v1/compile/wasm",
+                {
+                    "code": kvr_source,
+                    "name": tr.fn_name,
+                    "strict": strict,
+                    "fp_strict": fp_strict,
+                    "require_pure": effective_pure,
+                    "deny_effects": effective_deny,
+                    "emit_ts": True,
+                },
+            )
+            if c_status >= 400 or not c_data.get("ok", False):
+                _raise_verification_error(tr.fn_name, c_data, kvr_source)
+
+            wasm_bytes = base64.b64decode(c_data["wasm_base64"])
+            receipt_lines = c_data.get("receipt_lines", [])
+            receipt_text = "\n".join(receipt_lines) + ("\n" if receipt_lines else "")
+
+            def cloud_wrapped(*args: Any, **kwargs: Any) -> Any:
+                return fn(*args, **kwargs)
+
+            cloud_wrapped.__name__ = fn.__name__
+            cloud_wrapped.__doc__ = fn.__doc__
+            cloud_wrapped.__wrapped__ = fn
+            cloud_wrapped.verified = True  # type: ignore[attr-defined]
+            cloud_wrapped.cloud_verified = True  # type: ignore[attr-defined]
+            cloud_wrapped.cache_hit = False  # type: ignore[attr-defined]
+            cloud_wrapped.wasm_bytes = wasm_bytes  # type: ignore[attr-defined]
+            cloud_wrapped.ts_wrapper = c_data.get("ts_wrapper")  # type: ignore[attr-defined]
+            cloud_wrapped.proof_cert = c_data.get("proof_cert")  # type: ignore[attr-defined]
+            cloud_wrapped.receipt = receipt_text  # type: ignore[attr-defined]
+            cloud_wrapped.pr_badge = c_data.get("pr_badge", "")  # type: ignore[attr-defined]
+            cloud_wrapped.kvr_source = kvr_source  # type: ignore[attr-defined]
+            return cloud_wrapped
+
+        # Local compiler mode
         kolvyr_bin = find_kolvyr_bin()
 
         key_material = json.dumps(
@@ -142,6 +261,7 @@ def shield(
                 "rules": rule_list,
                 "auto_spec": auto_spec,
                 "strict": strict,
+                "fp_strict": fp_strict,
                 "pure": pure,
                 "deny": deny_list,
             },
@@ -175,7 +295,6 @@ def shield(
             kvr_source = tr.kvr_source
             kvr_path.write_text(kvr_source, encoding="utf-8")
 
-            # 0. Optional Upgrade 2: plain-English rule translation + automatic spec synthesis
             if rule_list or auto_spec:
                 s_cmd = [str(kolvyr_bin), "spec", str(kvr_path), "--json"]
                 for r in rule_list:
@@ -198,10 +317,11 @@ def shield(
             policy_flags: list[str] = []
             if effective_pure:
                 policy_flags.append("--require-pure")
+            if fp_strict:
+                policy_flags.append("--fp-strict")
             for svc in effective_deny:
                 policy_flags.extend(["--deny-effect", svc])
 
-            # 1. Verify + capability-sandbox in JSON mode
             v_cmd = [str(kolvyr_bin), "verify", str(kvr_path), "--json"]
             if strict:
                 v_cmd.append("--strict")
@@ -215,30 +335,13 @@ def shield(
                     v_data = {}
 
             if v_res.returncode != 0 or not v_data.get("ok", False):
-                diags = v_data.get("diagnostics", [])
-                first = diags[0] if diags else {}
-                code = first.get("code")
-                hint = first.get("repair_hint")
-                msg = first.get("message") or v_res.stderr.strip() or v_res.stdout.strip()
-                cex = None
-                for fn_rep in v_data.get("functions", []):
-                    for ob in fn_rep.get("obligations", []):
-                        if ob.get("counterexample"):
-                            cex = ob["counterexample"]
-                            break
-                full_msg = f"Kolvyr shield rejected `{tr.fn_name}` [{code or 'ERR'}]: {msg}"
-                if hint:
-                    full_msg += f"\n  repair_hint: {hint}"
-                raise VerificationError(
-                    full_msg,
-                    code=code,
-                    diagnostics=diags,
-                    counterexample=cex,
-                    repair_hint=hint,
-                    kvr_source=kvr_source,
+                _raise_verification_error(
+                    tr.fn_name,
+                    v_data,
+                    kvr_source,
+                    fallback=v_res.stderr.strip() or v_res.stdout.strip(),
                 )
 
-            # 2. Proof-gate compile native shared library + Python ctypes wrapper
             b_cmd = [
                 str(kolvyr_bin),
                 "build",
@@ -257,7 +360,6 @@ def shield(
                     f"Kolvyr build failed for `{tr.fn_name}`:\n{b_res.stdout}\n{b_res.stderr}"
                 )
 
-            # 3. Emit SHA-256 verifiable proof certificate
             c_cmd = [
                 str(kolvyr_bin),
                 "certify",
@@ -276,7 +378,6 @@ def shield(
                     f"Kolvyr certify failed for `{tr.fn_name}`:\n{c_res.stdout}\n{c_res.stderr}"
                 )
 
-            # 4. Generate & cache 5-line Proof Receipt + Markdown PR badge
             e_cmd = [str(kolvyr_bin), "explain", str(cert_path)]
             e_res = subprocess.run(e_cmd, capture_output=True, text=True)
             m_res = subprocess.run(e_cmd + ["--markdown"], capture_output=True, text=True)
@@ -314,6 +415,7 @@ def shield(
         wrapped.__doc__ = fn.__doc__
         wrapped.__wrapped__ = fn
         wrapped.verified = True  # type: ignore[attr-defined]
+        wrapped.cloud_verified = False  # type: ignore[attr-defined]
         wrapped.cache_hit = cache_hit  # type: ignore[attr-defined]
         wrapped.proof_cert = cert_data  # type: ignore[attr-defined]
         wrapped.receipt = receipt_text  # type: ignore[attr-defined]

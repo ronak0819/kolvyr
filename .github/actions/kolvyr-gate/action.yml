@@ -1,0 +1,47 @@
+name: "Kolvyr Proof-Lock PR Gate"
+description: "Block AI-introduced contract, capability, or formal-proof regressions against kolvyr.lock.json."
+
+inputs:
+  lockfile:
+    description: "Path to kolvyr.lock.json proof-lock manifest"
+    required: false
+    default: "kolvyr.lock.json"
+  kolvyr-bin:
+    description: "Path to the compiled kolvyr binary (builds via cargo if omitted)"
+    required: false
+    default: ""
+  strict:
+    description: "Fail on unknown proof obligations"
+    required: false
+    default: "true"
+  fp-strict:
+    description: "Require IEEE-754 QF_FP verification via Z3 for eligible f64 obligations"
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve kolvyr binary
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.kolvyr-bin }}" ] && [ -x "${{ inputs.kolvyr-bin }}" ]; then
+          echo "KOLVYR_GATE_BIN=${{ inputs.kolvyr-bin }}" >> "$GITHUB_ENV"
+        elif [ -x "./target/release/kolvyr" ]; then
+          echo "KOLVYR_GATE_BIN=./target/release/kolvyr" >> "$GITHUB_ENV"
+        else
+          cargo build --release
+          echo "KOLVYR_GATE_BIN=./target/release/kolvyr" >> "$GITHUB_ENV"
+        fi
+
+    - name: Check Kolvyr proof-lock & write PR summary
+      shell: bash
+      run: |
+        set +e
+        OUT=$("$KOLVYR_GATE_BIN" lock --check --lockfile "${{ inputs.lockfile }}" --markdown)
+        RC=$?
+        echo "$OUT"
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          echo "$OUT" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit $RC

@@ -39,7 +39,17 @@ pub fn verified_fn_set(report: &VerifyReport) -> BTreeSet<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifyOptions {
+    pub strict: bool,
+    pub fp_strict: bool,
+}
+
 pub fn verify_program(program: &Program, env: &TypeEnv, strict: bool) -> VerifyReport {
+    verify_program_with_opts(program, env, VerifyOptions { strict, fp_strict: false })
+}
+
+pub fn verify_program_with_opts(program: &Program, env: &TypeEnv, opts: VerifyOptions) -> VerifyReport {
     let t0 = Instant::now();
     let z3_ok = smt::z3_available();
 
@@ -65,7 +75,7 @@ pub fn verify_program(program: &Program, env: &TypeEnv, strict: bool) -> VerifyR
     for item in &program.items {
         match item {
             Item::Fn(f) => {
-                let fn_rep = verify_fn(f, env, &fn_defs, strict, &mut report.diagnostics);
+                let fn_rep = verify_fn(f, env, &fn_defs, opts, &mut report.diagnostics);
                 for ob_res in &fn_rep.obligations {
                     report.total += 1;
                     match &ob_res.status {
@@ -78,7 +88,7 @@ pub fn verify_program(program: &Program, env: &TypeEnv, strict: bool) -> VerifyR
             }
             Item::Layer(l) => {
                 for m in &l.methods {
-                    let fn_rep = verify_fn(m, env, &fn_defs, strict, &mut report.diagnostics);
+                    let fn_rep = verify_fn(m, env, &fn_defs, opts, &mut report.diagnostics);
                     for ob_res in &fn_rep.obligations {
                         report.total += 1;
                         match &ob_res.status {
@@ -1707,9 +1717,10 @@ fn verify_fn(
     f: &FnDef,
     env: &TypeEnv,
     fn_defs: &HashMap<String, &FnDef>,
-    strict: bool,
+    opts: VerifyOptions,
     diags: &mut Vec<Diagnostic>,
 ) -> FnVerifyReport {
+    let strict = opts.strict;
     let mut gen = VcGen {
         fn_name: f.full_name(),
         fn_def: f,
@@ -1728,7 +1739,15 @@ fn verify_fn(
     let mut all_proved = true;
     for ob in gen.obligations {
         let enriched = enrich_with_domain_axioms(&ob);
-        let mut status = prove_obligation_symbolic(&ob);
+        let fp_status = if opts.fp_strict {
+            smt::run_z3_fp(&ob)
+        } else {
+            None
+        };
+        let mut status = match fp_status {
+            Some(st) => st,
+            None => prove_obligation_symbolic(&ob),
+        };
         if matches!(status, ProofStatus::Unknown { .. }) {
             if let Some(z3_st) = smt::run_z3(&enriched) {
                 status = z3_st;
