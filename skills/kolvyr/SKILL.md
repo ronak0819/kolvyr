@@ -11,7 +11,7 @@ description: >-
   (`requires`/`ensures`/`invariant`/`old`/`forall`).
 ---
 
-# Kolvyr Programming Language (v0.3.0)
+# Kolvyr Programming Language (v0.4.0)
 
 **Kolvyr** (`.kvr`) is a standalone, native-compiled, zero-GC data-oriented programming language built in pure Rust (zero external crate dependencies). It combines:
 
@@ -46,6 +46,23 @@ description: >-
 | `kolvyr run <file.kvr> [--release] [--verified-elide-checks]` | Compile and run a `.kvr` program |
 | `kolvyr test <file.kvr>` | Compile and run all `test "..."` blocks |
 | `kolvyr bench <file.kvr> [--verified-elide-checks]` | Compile with `--release` and execute benchmark |
+| `kolvyr mcp` | Start zero-dependency MCP JSON-RPC 2.0 stdio server (5 tools: `verify`, `certify`, `inspect`, `emit_cuda`, `build_shared`) |
+
+## Zero-Syntax Python & MCP Quick Start
+
+- **Python `@kolvyr.shield` (`python/kolvyr/`, zero pip deps):**
+  ```python
+  import math, kolvyr
+
+  @kolvyr.shield(
+      requires=["x <= max_x", "sum_exp >= 1.0", "eps > 0.0"],
+      ensures=["r >= 0.0 and r <= 1.0"],
+      deny=["Net", "FileSystem"],
+  )
+  def stable_softmax_prob(x: float, max_x: float, sum_exp: float, eps: float) -> float:
+      return math.exp(x - max_x) / (sum_exp + eps)
+  ```
+- **MCP Server config:** `{ "mcpServers": { "kolvyr": { "command": "/path/to/kolvyr", "args": ["mcp"] } } }`
 
 ## Core Syntax & Idioms
 

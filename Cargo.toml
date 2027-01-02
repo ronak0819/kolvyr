@@ -1,6 +1,6 @@
 [package]
 name = "kolvyr"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Kolvyr: a native-compiled programming language with first-class SoA columnar tables, auto-fused SIMD sweep pipelines, effects, ownership, and contracts."
 

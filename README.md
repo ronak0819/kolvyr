@@ -1,9 +1,10 @@
-# Kolvyr v0.3.0 (`.kvr`)
+# Kolvyr v0.4.0 (`.kvr`)
 
 [![CI](https://github.com/ronak0819/kolvyr/actions/workflows/ci.yml/badge.svg)](https://github.com/ronak0819/kolvyr/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-### **Write structs once. Prove them safe at compile time. Run them at AVX2, OpenMP & CUDA speed.**
+### **The Zero-Syntax Verification, Sandboxing & 100× Speed Shield for AI Agents & Vibe Coders.**
+*(Powered under the hood by `.kvr` — zero-dep Rust compiler, Z3 formal prover, AVX2/OpenMP/CUDA & Python FFI.)*
 
 | Capability | **Kolvyr v0.3** | Anthropic Rattle | Rust | Mojo | Python |
 |---|:---:|:---:|:---:|:---:|:---:|
@@ -29,6 +30,34 @@ DEMO 3 (2M-particle verified SoA, 75% cols pruned):      73.71 ms Kolvyr .dll (6
 > **1. First-Class Structure-of-Arrays (`soa struct`) Tables** + column-liveness-pruned, auto-fused, branchless AVX2 SIMD, OpenMP, BLAS & CUDA/cuBLAS pipelines.
 >
 > **2. Compile-Time Formal Verification (`kolvyr verify`)** with a built-in zero-dependency symbolic prover + Z3 SMT-LIB2 fallback that proves contracts, bounds, div-by-zero, and math domains — or emits exact counterexamples.
+
+---
+
+## What's New in v0.4.0 (Upgrade 1 — Zero-Syntax Vibe-Coder Interface)
+
+Never write a single line of `.kvr` yourself — use Kolvyr straight from Python or your AI IDE:
+
+- **1-line Python decorator (`@kolvyr.shield` in [`python/kolvyr/`](python/kolvyr/)):** Transpiles pure Python AST → Kolvyr, proves contracts with Z3 + capability sandboxing (`deny=["Net", "FileSystem"]`), compiles a cached native AVX2/OpenMP library, emits a SHA-256 `*.proof.json` certificate, and supports zero-copy `array.array` and plain `list` buffers.
+
+  ```python
+  import math, kolvyr
+
+  @kolvyr.shield(
+      requires=["x <= max_x", "sum_exp >= 1.0", "eps > 0.0"],
+      ensures=["r >= 0.0 and r <= 1.0"],
+      deny=["Net", "FileSystem"],
+  )
+  def stable_softmax_prob(x: float, max_x: float, sum_exp: float, eps: float) -> float:
+      return math.exp(x - max_x) / (sum_exp + eps)
+  ```
+
+- **Built-in Zero-Dependency MCP Server (`kolvyr mcp` in [`src/mcp.rs`](src/mcp.rs)):** Plug Kolvyr directly into Claude Code, Cursor, Windsurf, Codex, or Antigravity with 5 tools (`kolvyr_verify`, `kolvyr_certify`, `kolvyr_inspect`, `kolvyr_emit_cuda`, `kolvyr_build_shared`):
+
+  ```json
+  { "mcpServers": { "kolvyr": { "command": "/path/to/kolvyr", "args": ["mcp"] } } }
+  ```
+
+- **Pure-Python Vibe-Coder Demo:** `PYTHONPATH=python python examples/vibe_coder_shield_demo.py` (catches `E0801` off-by-one bug, blocks `requests.post` with `E0406`, Z3-proves softmax ∈ `[0, 1]`, and accelerates a 1M-float Python loop).
 
 ---
 
@@ -132,6 +161,7 @@ See [`BENCHMARKS_V03.md`](BENCHMARKS_V03.md) for full methodology, checksums, an
 | `kolvyr run <file.kvr> [--release] [--verified-elide-checks]` | Compile and execute a Kolvyr program |
 | `kolvyr test <file.kvr>` | Compile and run all `test "..."` blocks |
 | `kolvyr bench <file.kvr> [--verified-elide-checks]` | Compile with `--release` and execute benchmark |
+| `kolvyr mcp` | Start zero-dependency MCP JSON-RPC 2.0 stdio server (`verify`, `certify`, `inspect`, `emit_cuda`, `build_shared`) |
 
 ## Quick Start
 

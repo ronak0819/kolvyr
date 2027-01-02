@@ -52,3 +52,6 @@ jobs:
           ./target/release/kolvyr build benchmarks/yc_demo/demo3_verified_particles.kvr --shared --release --verified --emit-python -o /tmp/libdemo3.so
           ./target/release/kolvyr emit-cuda benchmarks/yc_demo/demo3_verified_particles.kvr -o /tmp/demo3.cu
           ! ./target/release/kolvyr verify benchmarks/yc_demo/demo1_agent_guardrails_broken.kvr --strict --deny-effect Net
+
+      - name: Test zero-syntax Python @kolvyr.shield decorator
+        run: KOLVYR_BIN=./target/release/kolvyr PYTHONPATH=python python3 python/tests/test_shield.py

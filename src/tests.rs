@@ -1,4 +1,4 @@
-use crate::{agent_json, cert, codegen, cuda_gen, ffi_gen, loader, mono, parser, sema, smt, soa_opt, toolchain, verify};
+use crate::{agent_json, cert, codegen, cuda_gen, ffi_gen, loader, mcp, mono, parser, sema, smt, soa_opt, toolchain, verify};
 use std::fs;
 use std::process::Command;
 
@@ -1650,4 +1650,100 @@ fn yc_demo3_2m_particles_verified_and_cuda_pruned() {
     let cu = cuda_gen::emit_cuda(&prog, &env);
     assert!(cu.contains("d_mass") && cu.contains("d_vx") && cu.contains("d_x") && cu.contains("d_alive"));
     assert!(!cu.contains("d_charge") && !cu.contains("d_age") && !cu.contains("d_r"));
+}
+
+// ---------------------------------------------------------------------------
+// Kolvyr v0.4 Upgrade 1 — Zero-Dependency MCP Server Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mcp_initialize_notification_and_tools_list() {
+    let init = mcp::handle_json_rpc_line(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+    )
+    .expect("initialize must reply");
+    assert!(init.contains("\"protocolVersion\":\"2024-11-05\""), "{}", init);
+    assert!(init.contains("\"name\":\"kolvyr-mcp\""), "{}", init);
+
+    let notif = mcp::handle_json_rpc_line(
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    );
+    assert!(notif.is_none(), "notification must not emit a response");
+
+    let ping = mcp::handle_json_rpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+        .expect("ping must reply");
+    assert!(ping.contains("\"result\":{}"), "{}", ping);
+
+    let list = mcp::handle_json_rpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+        .expect("tools/list must reply");
+    for tool in [
+        "kolvyr_verify",
+        "kolvyr_certify",
+        "kolvyr_inspect",
+        "kolvyr_emit_cuda",
+        "kolvyr_build_shared",
+    ] {
+        assert!(list.contains(tool), "missing tool `{}` in {}", tool, list);
+    }
+}
+
+#[test]
+fn mcp_tools_verify_certify_inspect_and_cuda() {
+    // 1. kolvyr_verify — pass
+    let req_ok = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"kolvyr_verify","arguments":{"code":"export pure fn safe_div(a: f64, b: f64) -> f64 requires { b != 0.0 } { return a / b }","strict":true,"require_pure":true,"deny_effects":["Net","FileSystem"]}}}"#;
+    let res_ok = mcp::handle_json_rpc_line(req_ok).unwrap();
+    assert!(res_ok.contains("\"isError\":false"), "{}", res_ok);
+    assert!(res_ok.contains("\\\"ok\\\": true"), "{}", res_ok);
+
+    // 2. kolvyr_verify — catches E0801 off-by-one bug with counterexample
+    let req_bug = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"kolvyr_verify","arguments":{"code":"pure fn bad(bal: i64, amt: i64) -> i64 requires { amt >= 0 } requires { bal >= amt } ensures { r => r == bal - amt } { return bal - amt - 1 }","strict":true}}}"#;
+    let res_bug = mcp::handle_json_rpc_line(req_bug).unwrap();
+    assert!(res_bug.contains("\"isError\":true"), "{}", res_bug);
+    assert!(res_bug.contains("E0801"), "{}", res_bug);
+    assert!(res_bug.contains("repair_hint"), "{}", res_bug);
+
+    // 3. kolvyr_verify — blocks forbidden Net capability (E0406)
+    let req_net = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"kolvyr_verify","arguments":{"code":"service Net { fn post() -> bool }\nfn leak() needs { Net } { let _ = Net.post() }","deny_effects":["Net"]}}}"#;
+    let res_net = mcp::handle_json_rpc_line(req_net).unwrap();
+    assert!(res_net.contains("\"isError\":true"), "{}", res_net);
+    assert!(res_net.contains("E0406"), "{}", res_net);
+
+    // 4. kolvyr_certify — returns SHA-256 certificate
+    let req_cert = r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"kolvyr_certify","arguments":{"code":"export pure fn sq(x: f64) -> f64 ensures { r => r >= 0.0 } { return x * x }","strict":true,"require_pure":true}}}"#;
+    let res_cert = mcp::handle_json_rpc_line(req_cert).unwrap();
+    assert!(res_cert.contains("\"isError\":false"), "{}", res_cert);
+    assert!(res_cert.contains("kolvyr.proof.cert.v1"), "{}", res_cert);
+    assert!(res_cert.contains("certificate_sha256"), "{}", res_cert);
+
+    // 5. kolvyr_inspect + kolvyr_emit_cuda — hot-column pruning
+    let soa_code = r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"kolvyr_inspect","arguments":{"code":"soa struct P { x: f64, y: f64, z: f64, vx: f64 }\nfn step(mut t: Table<P>) { sweep parallel p in t { p.x += p.vx } }"}}}"#;
+    let res_insp = mcp::handle_json_rpc_line(soa_code).unwrap();
+    assert!(res_insp.contains("\"isError\":false"), "{}", res_insp);
+    assert!(res_insp.contains("bandwidth_saved_pct"), "{}", res_insp);
+    assert!(res_insp.contains("50.0"), "{}", res_insp);
+
+    let cuda_req = r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"kolvyr_emit_cuda","arguments":{"code":"soa struct P { x: f64, y: f64, z: f64, vx: f64 }\nfn step(mut t: Table<P>) { sweep parallel p in t { p.x += p.vx } }"}}}"#;
+    let res_cuda = mcp::handle_json_rpc_line(cuda_req).unwrap();
+    assert!(res_cuda.contains("\"isError\":false"), "{}", res_cuda);
+    assert!(res_cuda.contains("d_x") && res_cuda.contains("d_vx"), "{}", res_cuda);
+    assert!(!res_cuda.contains("d_y") && !res_cuda.contains("d_z"), "{}", res_cuda);
+}
+
+#[test]
+fn mcp_build_shared_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("kolvyr_mcp_ut_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let dir_esc = dir.display().to_string().replace('\\', "\\\\");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{{"name":"kolvyr_build_shared","arguments":{{"name":"mcp_demo","output_dir":"{}","strict":true,"require_pure":true,"deny_effects":["Net"],"code":"export pure fn safe_div(a: f64, b: f64) -> f64 requires {{ b != 0.0 }} {{ return a / b }}"}}}}}}"#,
+        dir_esc
+    );
+    let res = mcp::handle_json_rpc_line(&req).unwrap();
+    assert!(res.contains("\"isError\":false"), "{}", res);
+    assert!(res.contains("mcp_demo_kolvyr.py"), "{}", res);
+    assert!(res.contains("mcp_demo.proof.json"), "{}", res);
+    assert!(dir.join("mcp_demo.h").exists());
+    assert!(dir.join("mcp_demo_kolvyr.py").exists());
+    assert!(dir.join("mcp_demo.proof.json").exists());
+    let _ = fs::remove_dir_all(&dir);
 }

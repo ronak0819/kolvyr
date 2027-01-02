@@ -10,3 +10,4 @@
 *.proof.json
 *_kolvyr.py
 __pycache__/
+.kolvyr_cache/

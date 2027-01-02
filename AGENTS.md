@@ -15,7 +15,21 @@ cargo test
 
 # Run all 3 end-to-end verification + Python FFI + CUDA demo suites
 python3 benchmarks/yc_demo/run_all_demos.py
+
+# Run zero-syntax Python @kolvyr.shield tests & demo
+KOLVYR_BIN=./target/release/kolvyr PYTHONPATH=python python3 python/tests/test_shield.py
+KOLVYR_BIN=./target/release/kolvyr PYTHONPATH=python python3 examples/vibe_coder_shield_demo.py
 ```
+
+## MCP Server (`kolvyr mcp`)
+
+Register Kolvyr directly in Claude Code, Cursor, Windsurf, Codex, or Antigravity:
+
+```json
+{ "mcpServers": { "kolvyr": { "command": "/path/to/kolvyr", "args": ["mcp"] } } }
+```
+
+Tools exposed: `kolvyr_verify`, `kolvyr_certify`, `kolvyr_inspect`, `kolvyr_emit_cuda`, `kolvyr_build_shared`.
 
 Binary location after build: `./target/release/kolvyr` (`target\release\kolvyr.exe` on Windows).
 
@@ -58,7 +72,9 @@ When authoring Kolvyr kernels for a user or downstream Python codebase:
 | `src/cuda_gen.rs` | Standalone CUDA/cuBLAS (`.cu`) emitter (hot-column-only PCIe transfers) |
 | `src/ffi_gen.rs` | C ABI `KOLVYR_EXPORT` wrappers, `.h` header, Python `ctypes` wrapper + scalar boundary guards |
 | `src/agent_json.rs` | Machine-readable `--json` diagnostics, `capabilities`, and `repair_hint` output |
+| `src/mcp.rs` | Zero-dependency MCP JSON-RPC 2.0 stdio server (`kolvyr mcp`) |
 | `src/cert.rs` | Pure-Rust FIPS 180-4 SHA-256 & `kolvyr.proof.cert.v1` emitter |
+| `python/kolvyr/` | Zero-dependency `@kolvyr.shield` Python decorator & AST → `.kvr` transpiler |
 | `src/toolchain.rs` | Cross-platform GCC/OpenMP/OpenBLAS/`nvcc` invocation |
 | `src/main.rs` | CLI driver (`new`, `check`, `verify`, `certify`, `inspect`, `emit-c`, `emit-cuda`, `build`, `run`, `test`, `bench`) |
 | `src/tests.rs` | Unit + end-to-end native, Z3, capability-policy, cert & Python FFI tests |

@@ -6,6 +6,7 @@ mod cuda_gen;
 mod ffi_gen;
 mod lexer;
 mod loader;
+mod mcp;
 mod mono;
 mod parser;
 mod sema;
@@ -42,12 +43,13 @@ fn main() {
         "run" => cmd_run(&args[2..], false),
         "test" => cmd_test(&args[2..]),
         "bench" => cmd_run(&args[2..], true),
+        "mcp" => mcp::run_mcp_server(),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
         }
         "-V" | "--version" => {
-            println!("kolvyr 0.3.0 (Verified Contracts + SMT/Z3 + Capability Sandboxing + Python FFI + SoA + AVX2 + BLAS + CUDA/cuBLAS)");
+            println!("kolvyr 0.4.0 (MCP Server + Python @kolvyr.shield + Verified Contracts + SMT/Z3 + Capability Sandboxing + Python FFI + SoA + AVX2 + BLAS + CUDA/cuBLAS)");
             Ok(())
         }
         other => Err(format!("unknown command `{}`. Run `kolvyr --help` for usage.", other)),
@@ -61,7 +63,7 @@ fn main() {
 
 fn print_usage() {
     println!(
-        r#"Kolvyr 0.3.0 — Native-compiled language with Formal Verification, Zero-Trust Capability Sandboxing, Python FFI & SoA AVX2/OpenMP/CUDA
+        r#"Kolvyr 0.4.0 — Verified, Sandboxed AVX2/OpenMP/CUDA Shield for AI Agents & Vibe Coders
 
 USAGE:
     kolvyr <COMMAND> [OPTIONS]
@@ -86,7 +88,8 @@ COMMANDS:
                                        Compile and run a Kolvyr program
     test <file.kvr>                    Compile and run all `test "..."` blocks
     bench <file.kvr> [--verified-elide-checks]
-                                       Compile with --release and execute benchmark"#
+                                       Compile with --release and execute benchmark
+    mcp                                Start zero-dependency MCP JSON-RPC 2.0 stdio server"#
     );
 }
 
